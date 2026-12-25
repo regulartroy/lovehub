@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../screens/manage_hub_screen.dart';
 import '../screens/dashboard_screen.dart';
+import '../screens/kiosk/kiosk_screen.dart';
 import '../screens/invite_screen.dart';
 import '../screens/sharing_screen.dart';
 import '../screens/add_friend_screen.dart';
@@ -297,6 +298,19 @@ class AppDrawer extends StatelessWidget {
                         .toList(),
                   ),
                 ),
+              );
+            },
+          ),
+
+          ListTile(
+            leading: const Icon(Icons.tablet_mac_rounded, color: Colors.teal),
+            title: const Text('Home kiosk'),
+            subtitle: const Text('Landscape deck for the Pixel 7'),
+            onTap: () {
+              Navigator.pop(context);
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const KioskGate()),
               );
             },
           ),
