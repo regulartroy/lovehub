@@ -170,3 +170,10 @@ exports.smartSortShopping = onCall(
     }
   },
 );
+
+// LoveHub home-kiosk proxy (Spotify + Hive). Hub-member gated; answers
+// 503 not_configured until the Spotify / Hive credentials are set up.
+Object.assign(
+  exports,
+  require('./kiosk_proxy').createKioskFunctions({ assertHubMember, firestore }),
+);
