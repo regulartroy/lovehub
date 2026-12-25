@@ -20,9 +20,18 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Kiosk proxy token store (Spotify / Hive sessions). Server-only:
+    // Cloud Functions use the Admin SDK, which bypasses these rules.
+    // Rules are allow-only, so the catch-all below must also skip
+    // kioskPrivate, otherwise it would still grant signed-in clients access.
+    match /kioskPrivate/{document=**} {
+      allow read, write: if false;
+    }
+
     match /{document=**} {
       allow read, write: if request.auth != null
-          && request.path[3] != 'appMeta';
+          && request.path[3] != 'appMeta'
+          && request.path[3] != 'kioskPrivate';
     }
   }
 }

@@ -54,3 +54,30 @@ test('hive control validation', () => {
   assert.deepEqual(parseHiveControl({ action: 'setMode', mode: 'boost' }), { action: 'setMode', mode: 'boost' });
   assert.throws(() => parseHiveControl({ action: 'setDevice', deviceId: 'x' }));
 });
+
+const { readKioskConfig, spotifyConfigured, createKioskFunctions } = require('./kiosk_proxy');
+
+test('config is optional and read from env', () => {
+  assert.equal(spotifyConfigured(readKioskConfig({})), false);
+  assert.equal(spotifyConfigured(readKioskConfig({ SPOTIFY_CLIENT_ID: 'a', SPOTIFY_CLIENT_SECRET: 'b' })), false);
+  assert.equal(
+    spotifyConfigured(readKioskConfig({ SPOTIFY_CLIENT_ID: 'a', SPOTIFY_CLIENT_SECRET: 'b', KIOSK_OAUTH_STATE_SECRET: 'c' })),
+    true,
+  );
+});
+
+test('kiosk functions load without any secrets declared', () => {
+  const fns = createKioskFunctions({ assertHubMember: async () => {}, firestore: () => ({}), env: {} });
+  assert.deepEqual(Object.keys(fns).sort(), [
+    'kioskHiveControl',
+    'kioskHiveState',
+    'kioskSpotifyAuthCallback',
+    'kioskSpotifyAuthStart',
+    'kioskSpotifyControl',
+    'kioskSpotifyDevices',
+    'kioskSpotifyState',
+  ]);
+  for (const f of Object.values(fns)) {
+    assert.equal(f.__endpoint.secretEnvironmentVariables, undefined);
+  }
+});

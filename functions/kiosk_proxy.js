@@ -11,8 +11,9 @@
 //   callable protocol) and hub membership (assertHubMember).
 // - Spotify / Hive tokens live server-side only, in `kioskPrivate/{hubId}`,
 //   which firestore.rules must deny to every client before deploy.
-// - App secrets (Spotify client id/secret) come from Secret Manager via
-//   defineSecret, never from client code or git.
+// - App credentials (Spotify client id/secret) are read from runtime
+//   environment variables, never from client code or git. They are optional:
+//   until they exist the Spotify/Hive endpoints answer 503 not_configured.
 
 const crypto = require('node:crypto');
 
@@ -199,28 +200,53 @@ function parseHiveControl(data) {
  */
 const hiveAdapter = {
   async readState() {
-    throw new KioskProxyError('failed-precondition', 'Hive is not linked yet.');
+    throw new KioskProxyError('unavailable', 'Hive is not configured yet.');
   },
   async applyControl() {
-    throw new KioskProxyError('failed-precondition', 'Hive is not linked yet.');
+    throw new KioskProxyError('unavailable', 'Hive is not configured yet.');
   },
 };
 
 /**
- * Builds the Cloud Functions. Called lazily so requiring this module for
- * unit tests does not need firebase-functions secrets.
+ * Runtime config, read from environment variables (functions/.env.<project>
+ * or Secret Manager bindings added later). Deliberately NOT `defineSecret`:
+ * a declared secret that does not exist yet makes `firebase deploy` fail,
+ * and the Spotify credentials do not exist until Tom creates the app.
  */
-function createKioskFunctions({ assertHubMember, firestore }) {
-  const { onCall, onRequest, HttpsError } = require('firebase-functions/v2/https');
-  const { defineSecret } = require('firebase-functions/params');
+function readKioskConfig(env = process.env) {
+  const pick = (k) => (typeof env[k] === 'string' && env[k].trim() ? env[k].trim() : '');
+  return {
+    spotifyClientId: pick('SPOTIFY_CLIENT_ID'),
+    spotifyClientSecret: pick('SPOTIFY_CLIENT_SECRET'),
+    oauthStateSecret: pick('KIOSK_OAUTH_STATE_SECRET'),
+  };
+}
 
-  const spotifyClientId = defineSecret('SPOTIFY_CLIENT_ID');
-  const spotifyClientSecret = defineSecret('SPOTIFY_CLIENT_SECRET');
-  const oauthStateSecret = defineSecret('KIOSK_OAUTH_STATE_SECRET');
+function spotifyConfigured(cfg) {
+  return Boolean(cfg.spotifyClientId && cfg.spotifyClientSecret && cfg.oauthStateSecret);
+}
+
+const KIOSK_CALLBACK_URL =
+  'https://europe-west2-lovehub-26107.cloudfunctions.net/kioskSpotifyAuthCallback';
+
+/**
+ * Builds the Cloud Functions. Called lazily so requiring this module for
+ * unit tests does not need firebase-functions.
+ */
+function createKioskFunctions({ assertHubMember, firestore, env = process.env }) {
+  const { onCall, onRequest, HttpsError } = require('firebase-functions/v2/https');
   const region = 'europe-west2';
+  const config = () => readKioskConfig(env);
+
+  function notConfigured(what) {
+    return new HttpsError('unavailable', `${what} is not configured yet.`, {
+      status: 'not_configured',
+    });
+  }
 
   async function requireMember(request, action) {
     const uid = request.auth && request.auth.uid;
+    if (!uid) throw new HttpsError('unauthenticated', `Sign in to ${action}.`);
     const hubId = request.data && request.data.hubId;
     try {
       await assertHubMember(uid, hubId, firestore(), action);
@@ -245,18 +271,19 @@ function createKioskFunctions({ assertHubMember, firestore }) {
     return spotify;
   }
 
-  async function spotifyAccessToken(hubId) {
+  function basicAuth(cfg) {
+    return Buffer.from(`${cfg.spotifyClientId}:${cfg.spotifyClientSecret}`).toString('base64');
+  }
+
+  async function spotifyAccessToken(hubId, cfg) {
     const tokens = await spotifyTokens(hubId);
     if (tokens.expiresAt && tokens.expiresAt > Date.now() + 60_000) {
       return tokens.accessToken;
     }
-    const basic = Buffer.from(
-      `${spotifyClientId.value()}:${spotifyClientSecret.value()}`,
-    ).toString('base64');
     const res = await fetch(SPOTIFY_TOKEN_URL, {
       method: 'POST',
       headers: {
-        Authorization: `Basic ${basic}`,
+        Authorization: `Basic ${basicAuth(cfg)}`,
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: new URLSearchParams({
@@ -278,8 +305,8 @@ function createKioskFunctions({ assertHubMember, firestore }) {
     return next.accessToken;
   }
 
-  async function spotifyFetch(hubId, method, path, body) {
-    const token = await spotifyAccessToken(hubId);
+  async function spotifyFetch(hubId, cfg, method, path, body) {
+    const token = await spotifyAccessToken(hubId, cfg);
     return fetch(`${SPOTIFY_API}${path}`, {
       method,
       headers: {
@@ -290,44 +317,49 @@ function createKioskFunctions({ assertHubMember, firestore }) {
     });
   }
 
-  const spotifySecrets = [spotifyClientId, spotifyClientSecret, oauthStateSecret];
-
   return {
     // Returns the Spotify authorize URL for a hub member to open once.
-    kioskSpotifyAuthStart: onCall({ region, secrets: spotifySecrets }, async (request) => {
+    kioskSpotifyAuthStart: onCall({ region }, async (request) => {
       const { uid, hubId } = await requireMember(request, 'connect Spotify');
+      const cfg = config();
+      if (!spotifyConfigured(cfg)) throw notConfigured('Spotify');
       const nonce = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
-      const state = signOAuthState({ hubId, uid, nonce }, oauthStateSecret.value());
+      const state = signOAuthState({ hubId, uid, nonce }, cfg.oauthStateSecret);
       return {
         url: buildSpotifyAuthorizeUrl({
-          clientId: spotifyClientId.value(),
-          redirectUri: request.data.redirectUri,
+          clientId: cfg.spotifyClientId,
+          redirectUri: KIOSK_CALLBACK_URL,
           state,
         }),
+        redirectUri: KIOSK_CALLBACK_URL,
       };
     }),
 
     // Spotify redirects the browser here with ?code&state.
-    kioskSpotifyAuthCallback: onRequest({ region, secrets: spotifySecrets }, async (req, res) => {
-      const verified = verifyOAuthState(req.query.state, oauthStateSecret.value());
+    kioskSpotifyAuthCallback: onRequest({ region }, async (req, res) => {
+      const cfg = config();
+      if (!spotifyConfigured(cfg)) {
+        res.status(503).json({
+          status: 'not_configured',
+          message: 'Spotify is not configured yet.',
+        });
+        return;
+      }
+      const verified = verifyOAuthState(req.query.state, cfg.oauthStateSecret);
       if (!verified || typeof req.query.code !== 'string') {
         res.status(400).send('Spotify link expired or invalid. Start again from LoveHub.');
         return;
       }
-      const redirectUri = `https://${req.hostname}${req.path}`;
-      const basic = Buffer.from(
-        `${spotifyClientId.value()}:${spotifyClientSecret.value()}`,
-      ).toString('base64');
       const tokenRes = await fetch(SPOTIFY_TOKEN_URL, {
         method: 'POST',
         headers: {
-          Authorization: `Basic ${basic}`,
+          Authorization: `Basic ${basicAuth(cfg)}`,
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body: new URLSearchParams({
           grant_type: 'authorization_code',
           code: req.query.code,
-          redirect_uri: redirectUri,
+          redirect_uri: KIOSK_CALLBACK_URL,
         }),
       });
       if (!tokenRes.ok) {
@@ -350,12 +382,14 @@ function createKioskFunctions({ assertHubMember, firestore }) {
       res.status(200).send('Spotify connected. You can close this tab and return to the kiosk.');
     }),
 
-    kioskSpotifyState: onCall({ region, secrets: spotifySecrets }, async (request) => {
+    kioskSpotifyState: onCall({ region }, async (request) => {
       const { hubId } = await requireMember(request, 'control Spotify');
+      const cfg = config();
+      if (!spotifyConfigured(cfg)) throw notConfigured('Spotify');
       try {
         const [player, devices] = await Promise.all([
-          spotifyFetch(hubId, 'GET', '/me/player'),
-          spotifyFetch(hubId, 'GET', '/me/player/devices'),
+          spotifyFetch(hubId, cfg, 'GET', '/me/player'),
+          spotifyFetch(hubId, cfg, 'GET', '/me/player/devices'),
         ]);
         const playerJson = player.status === 200 ? await player.json() : null;
         const devicesJson = devices.ok ? await devices.json() : null;
@@ -365,12 +399,27 @@ function createKioskFunctions({ assertHubMember, firestore }) {
       }
     }),
 
-    kioskSpotifyControl: onCall({ region, secrets: spotifySecrets }, async (request) => {
+    kioskSpotifyDevices: onCall({ region }, async (request) => {
       const { hubId } = await requireMember(request, 'control Spotify');
+      const cfg = config();
+      if (!spotifyConfigured(cfg)) throw notConfigured('Spotify');
+      try {
+        const devices = await spotifyFetch(hubId, cfg, 'GET', '/me/player/devices');
+        const json = devices.ok ? await devices.json() : null;
+        return { devices: normalizeSpotifyState(null, json).devices };
+      } catch (error) {
+        throw wrap(error);
+      }
+    }),
+
+    kioskSpotifyControl: onCall({ region }, async (request) => {
+      const { hubId } = await requireMember(request, 'control Spotify');
+      const cfg = config();
+      if (!spotifyConfigured(cfg)) throw notConfigured('Spotify');
       try {
         const control = parseSpotifyControl(request.data);
         const call = spotifyControlRequest(control);
-        const res = await spotifyFetch(hubId, call.method, call.path, call.body);
+        const res = await spotifyFetch(hubId, cfg, call.method, call.path, call.body);
         if (!res.ok && res.status !== 404) {
           throw new KioskProxyError('unavailable', 'Spotify did not accept that.');
         }
@@ -392,7 +441,8 @@ function createKioskFunctions({ assertHubMember, firestore }) {
     kioskHiveControl: onCall({ region }, async (request) => {
       await requireMember(request, 'control Hive');
       try {
-        return await hiveAdapter.applyControl(parseHiveControl(request.data));
+        parseHiveControl(request.data);
+        return await hiveAdapter.applyControl();
       } catch (error) {
         throw wrap(error);
       }
@@ -411,4 +461,7 @@ module.exports = {
   parseHiveControl,
   hiveAdapter,
   createKioskFunctions,
+  readKioskConfig,
+  spotifyConfigured,
+  KIOSK_CALLBACK_URL,
 };
