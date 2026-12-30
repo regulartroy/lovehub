@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:cloud_functions/cloud_functions.dart';
 
+import 'kiosk_media_state.dart';
+
 class SonosTrack {
   const SonosTrack({required this.title, required this.artist, this.artUrl});
   final String title;
@@ -18,6 +20,7 @@ class SonosGroup {
     required this.isPlaying,
     this.volume,
     this.track,
+    this.supportsVolume = true,
   });
 
   final String id;
@@ -26,6 +29,17 @@ class SonosGroup {
   final bool isPlaying;
   final int? volume;
   final SonosTrack? track;
+  final bool supportsVolume;
+
+  SonosGroup withVolume(int? volume, {bool? supportsVolume}) => SonosGroup(
+    id: id,
+    name: name,
+    rooms: rooms,
+    isPlaying: isPlaying,
+    volume: volume,
+    track: track,
+    supportsVolume: supportsVolume ?? this.supportsVolume,
+  );
 }
 
 class SonosFavorite {
@@ -131,6 +145,7 @@ class SonosKioskState {
                 : const [],
             isPlaying: gm['isPlaying'] == true,
             volume: (gm['volume'] as num?)?.toInt(),
+            supportsVolume: gm['supportsVolume'] != false,
             track: t == null
                 ? null
                 : SonosTrack(
@@ -173,7 +188,8 @@ class SonosKioskService {
     required this.hubId,
     Future<dynamic> Function(String name, Map<String, dynamic> data)? call,
     bool autoPoll = true,
-  }) : _call = call ?? _firebaseCall {
+  }) : _call = call ?? _firebaseCall,
+       _autoPoll = autoPoll {
     if (autoPoll) {
       _poll = Timer.periodic(const Duration(seconds: 8), (_) => refresh());
     }
@@ -183,8 +199,22 @@ class SonosKioskService {
   final String hubId;
   final Future<dynamic> Function(String name, Map<String, dynamic> data) _call;
   final _controller = StreamController<SonosKioskState>.broadcast();
+  final bool _autoPoll;
   Timer? _poll;
   bool _busy = false;
+  bool _refreshQueued = false;
+  bool _disposed = false;
+  int _generation = 0;
+  bool _lastRateLimited = false;
+  final _backoff = KioskPollBackoff();
+  final _errors = KioskControlErrors();
+  final Map<String, KioskVolumeHold> _holds = {};
+  final Map<String, int?> _confirmedVolumes = {};
+  final Set<String> _volumeBlocked = {};
+  final Map<String, ({int volume, int generation})> _queuedVolumes = {};
+  final Map<String, Future<void>> _volumeWorkers = {};
+
+  Stream<String> get controlErrors => _errors.stream;
 
   SonosKioskState _state = const SonosKioskState(
     configured: false,
@@ -207,52 +237,208 @@ class SonosKioskService {
   }
 
   void _emit(SonosKioskState next) {
+    if (_disposed) return;
     _state = next;
     if (!_controller.isClosed) _controller.add(next);
   }
 
+  void _showVolume(String groupId, int? volume, {bool? supportsVolume}) {
+    final st = _state;
+    _emit(
+      SonosKioskState(
+        configured: st.configured,
+        connected: st.connected,
+        reason: st.reason,
+        message: st.message,
+        groups: [
+          for (final g in st.groups)
+            if (g.id == groupId)
+              g.withVolume(volume, supportsVolume: supportsVolume)
+            else
+              g,
+        ],
+        favorites: st.favorites,
+        link: st.link,
+      ),
+    );
+  }
+
+  void _recordFailure(Object error) {
+    _lastRateLimited =
+        kioskErrorStatus(error) == 'rate_limited' ||
+        (error is FirebaseFunctionsException &&
+            error.code == 'resource-exhausted');
+    _backoff.fail(
+      error,
+      base: const Duration(seconds: 8),
+      onReady: _autoPoll && !_disposed ? () => unawaited(refresh()) : null,
+    );
+  }
+
+  SonosGroup? _group(String id) {
+    for (final g in _state.groups) {
+      if (g.id == id) return g;
+    }
+    return null;
+  }
+
+  void startVolumeDrag(String groupId) {
+    final g = _group(groupId);
+    if (g == null || !g.supportsVolume) return;
+    final hold = _holds.putIfAbsent(groupId, KioskVolumeHold.new);
+    if (!hold.active) _confirmedVolumes[groupId] = g.volume;
+    hold.start(g.volume ?? 0);
+  }
+
+  void previewVolume(String groupId, int volume) {
+    final g = _group(groupId);
+    if (g == null || !g.supportsVolume) return;
+    final existing = _holds[groupId];
+    if (existing == null || !existing.dragging) startVolumeDrag(groupId);
+    final value = volume.clamp(0, 100);
+    _holds[groupId]!.preview(value);
+    _showVolume(groupId, value);
+  }
+
+  void _clearVolumeHolds() {
+    for (final hold in _holds.values) {
+      hold.clear();
+    }
+    _confirmedVolumes.clear();
+    _queuedVolumes.clear();
+  }
+
   Future<void> refresh() async {
-    if (_busy) return;
+    if (_disposed || _busy || _backoff.blocked) return;
     _busy = true;
+    final generation = _generation;
+    final revisions = {for (final e in _holds.entries) e.key: e.value.revision};
+    final heldAtStart = {
+      for (final e in _holds.entries)
+        if (e.value.active) e.key,
+    };
     try {
       final data = await _call('kioskSonosState', {'hubId': hubId});
-      _emit(SonosKioskState.parse(data));
-    } on FirebaseFunctionsException catch (error) {
-      final details = error.details;
-      final notConfigured =
-          (details is Map && details['status'] == 'not_configured') ||
-          (error.message ?? '').contains('not configured');
+      if (_disposed || generation != _generation) return;
+      if (data is! Map) throw const FormatException('Invalid Sonos state');
+      final parsed = SonosKioskState.parse(data);
+      _backoff.succeed();
+      final sameAccount = _state.link?.accountUid == parsed.link?.accountUid;
+      if (!parsed.connected || !sameAccount) {
+        _clearVolumeHolds();
+        _volumeBlocked.clear();
+      }
+      final groups = <SonosGroup>[];
+      for (final g in parsed.groups) {
+        var volume = g.volume;
+        final hold = _holds[g.id];
+        if (sameAccount && parsed.connected && hold != null) {
+          if (hold.value != null) {
+            volume = hold.value;
+          } else if (heldAtStart.contains(g.id) ||
+              hold.revision != (revisions[g.id] ?? 0)) {
+            volume = _group(g.id)?.volume ?? volume;
+          }
+        }
+        groups.add(
+          g.withVolume(
+            volume,
+            supportsVolume: g.supportsVolume && !_volumeBlocked.contains(g.id),
+          ),
+        );
+      }
       _emit(
         SonosKioskState(
-          configured: !notConfigured,
+          configured: parsed.configured,
+          connected: parsed.connected,
+          reason: parsed.reason,
+          message: parsed.message,
+          groups: groups,
+          favorites: parsed.favorites,
+          link: parsed.link,
+        ),
+      );
+    } catch (error) {
+      if (_disposed || generation != _generation) return;
+      final details = error is FirebaseFunctionsException
+          ? error.details
+          : null;
+      final notConfigured =
+          (details is Map && details['status'] == 'not_configured') ||
+          (error is FirebaseFunctionsException &&
+              (error.message ?? '').contains('not configured'));
+      final transient = kioskTransientError(error);
+      if (transient) _recordFailure(error);
+      if (transient && _state.connected) return;
+      _clearVolumeHolds();
+      _emit(
+        SonosKioskState(
+          configured: error is FirebaseFunctionsException
+              ? !notConfigured
+              : _state.configured,
           connected: false,
           reason: notConfigured ? 'not_configured' : 'error',
           message: notConfigured
               ? 'Sonos is not set up yet.'
-              : (error.message ?? 'Sonos did not respond.'),
-          link: _state.link,
-        ),
-      );
-    } catch (_) {
-      _emit(
-        SonosKioskState(
-          configured: _state.configured,
-          connected: false,
-          reason: 'error',
-          message: 'Sonos did not respond.',
+              : error is FirebaseFunctionsException
+              ? (error.message ?? 'Sonos did not respond.')
+              : 'Sonos did not respond.',
           link: _state.link,
         ),
       );
     } finally {
       _busy = false;
+      if (_refreshQueued && !_disposed) {
+        _refreshQueued = false;
+        unawaited(refresh());
+      }
     }
   }
 
+  bool _isRateLimited(Object error) =>
+      kioskErrorStatus(error) == 'rate_limited' ||
+      (error is FirebaseFunctionsException &&
+          error.code == 'resource-exhausted');
+
   Future<void> _control(Map<String, dynamic> payload) async {
+    if (_disposed) return;
+    final action = payload['action'];
+    final changesAccount = action == 'unlink' || action == 'selectAccount';
+    if (!changesAccount && _backoff.blocked && _lastRateLimited) {
+      _errors.add(
+        'Sonos is receiving too many requests. Please wait a moment.',
+      );
+      return;
+    }
     try {
       await _call('kioskSonosControl', {'hubId': hubId, ...payload});
-    } catch (_) {}
+    } catch (error) {
+      if (_disposed) return;
+      if (_isRateLimited(error)) _recordFailure(error);
+      _errors.add(kioskControlErrorMessage(error, 'Sonos'));
+      return;
+    }
+    if (_disposed) return;
+    if (changesAccount) {
+      _generation++;
+      _clearVolumeHolds();
+      _volumeBlocked.clear();
+      _emit(
+        SonosKioskState(
+          configured: _state.configured,
+          connected: false,
+          message: 'Checking Sonos…',
+          link: _state.link,
+        ),
+      );
+      if (_lastRateLimited) _backoff.dispose();
+    }
     await Future<void>.delayed(const Duration(milliseconds: 500));
+    if (_disposed || _backoff.blocked) return;
+    if (_busy) {
+      _refreshQueued = true;
+      return;
+    }
     await refresh();
   }
 
@@ -261,10 +447,78 @@ class SonosKioskService {
   Future<void> next(String groupId) => _control({'action': 'next', 'groupId': groupId});
   Future<void> previous(String groupId) =>
       _control({'action': 'previous', 'groupId': groupId});
-  Future<void> setVolume(String groupId, int volume) =>
-      _control({'action': 'volume', 'groupId': groupId, 'volume': volume.clamp(0, 100)});
-  Future<void> playFavorite(String groupId, String favoriteId) =>
-      _control({'action': 'favorite', 'groupId': groupId, 'favoriteId': favoriteId});
+  Future<void> setVolume(String groupId, int volume) {
+    if (_disposed) return Future<void>.value();
+    final g = _group(groupId);
+    if (g != null && (!g.supportsVolume || _volumeBlocked.contains(groupId))) {
+      _holds[groupId]?.clear();
+      return Future<void>.value();
+    }
+    final hold = _holds.putIfAbsent(groupId, KioskVolumeHold.new);
+    if (!hold.active) _confirmedVolumes[groupId] = g?.volume;
+    final value = volume.clamp(0, 100);
+    hold.release(value);
+    _showVolume(groupId, value);
+    _queuedVolumes[groupId] = (volume: value, generation: _generation);
+    final existing = _volumeWorkers[groupId];
+    if (existing != null) return existing;
+    hold.beginRequest();
+    final done = Completer<void>();
+    _volumeWorkers[groupId] = done.future;
+    unawaited(() async {
+      try {
+        while (_queuedVolumes.containsKey(groupId) && !_disposed) {
+          final request = _queuedVolumes.remove(groupId)!;
+          if (request.generation != _generation) continue;
+          if (_volumeBlocked.contains(groupId)) continue;
+          try {
+            if (_backoff.blocked && _lastRateLimited) {
+              throw _SonosLocalRateLimit();
+            }
+            await _call('kioskSonosControl', {
+              'hubId': hubId,
+              'action': 'volume',
+              'groupId': groupId,
+              'volume': request.volume,
+            });
+            if (_disposed || request.generation != _generation) continue;
+            _confirmedVolumes[groupId] = request.volume;
+          } catch (error) {
+            if (_disposed || request.generation != _generation) continue;
+            if (_isRateLimited(error)) _recordFailure(error);
+            final disabled = kioskErrorStatus(error) == 'volume_disallowed';
+            if (disabled) _volumeBlocked.add(groupId);
+            var volume = _group(groupId)?.volume;
+            if (!_queuedVolumes.containsKey(groupId) && !hold.dragging) {
+              volume = _confirmedVolumes[groupId];
+              hold.value = volume;
+            }
+            _showVolume(
+              groupId,
+              volume,
+              supportsVolume: disabled ? false : null,
+            );
+            _errors.add(
+              error is _SonosLocalRateLimit
+                  ? 'Sonos is receiving too many requests. Please wait a moment.'
+                  : kioskControlErrorMessage(error, 'Sonos'),
+            );
+          }
+        }
+      } finally {
+        hold.endRequest();
+        _volumeWorkers.remove(groupId);
+        done.complete();
+      }
+    }());
+    return done.future;
+  }
+
+  Future<void> playFavorite(String groupId, String favoriteId) => _control({
+    'action': 'favorite',
+    'groupId': groupId,
+    'favoriteId': favoriteId,
+  });
   Future<void> unlinkMine() => _control({'action': 'unlink'});
   Future<void> selectAccount(String? uid) =>
       _control({'action': 'selectAccount', 'accountUid': uid});
@@ -279,7 +533,13 @@ class SonosKioskService {
   }
 
   void dispose() {
+    _disposed = true;
     _poll?.cancel();
+    _clearVolumeHolds();
+    _backoff.dispose();
+    _errors.dispose();
     _controller.close();
   }
 }
+
+class _SonosLocalRateLimit implements Exception {}

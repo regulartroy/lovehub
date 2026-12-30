@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../../kiosk/kiosk_link_launcher.dart';
+import '../../kiosk/kiosk_media_state.dart';
 import '../../kiosk/sonos_kiosk_service.dart';
+import 'kiosk_media_controls.dart';
 import '../../widgets/dashboard/dashboard_theme.dart';
 
 const _sonosTint = Color(0xFFE0E0E0);
@@ -97,53 +99,67 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<SonosKioskState>(
-      stream: widget.service.changes,
-      initialData: widget.service.state,
-      builder: (context, snap) {
-        final s = snap.data ?? widget.service.state;
-        return Container(
-          padding: EdgeInsets.all(widget.compact ? 10 : 14),
-          decoration: DashboardTheme.glassCard(tint: _sonosTint),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  const Icon(Icons.speaker_rounded, color: _sonosTint, size: 18),
-                  const SizedBox(width: 6),
-                  const Expanded(
-                    child: Text(
-                      'SONOS',
-                      style: TextStyle(
-                        color: _sonosTint,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1.4,
+    return KioskControlErrorListener(
+      errors: widget.service.controlErrors,
+      child: StreamBuilder<SonosKioskState>(
+        stream: widget.service.changes,
+        initialData: widget.service.state,
+        builder: (context, snap) {
+          final s = snap.data ?? widget.service.state;
+          return Container(
+            padding: EdgeInsets.all(widget.compact ? 10 : 14),
+            decoration: DashboardTheme.glassCard(tint: _sonosTint),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.speaker_rounded,
+                      color: _sonosTint,
+                      size: 18,
+                    ),
+                    const SizedBox(width: 6),
+                    const Expanded(
+                      child: Text(
+                        'SONOS',
+                        style: TextStyle(
+                          color: _sonosTint,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 1.4,
+                        ),
                       ),
                     ),
-                  ),
-                  if (!s.configured)
-                    Container(
-                      key: const Key('kiosk-sonos-not-configured'),
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(color: Colors.white24),
+                    if (!s.configured)
+                      Container(
+                        key: const Key('kiosk-sonos-not-configured'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: const Text(
+                          'NOT SET UP YET',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
                       ),
-                      child: const Text(
-                        'NOT SET UP YET',
-                        style: TextStyle(color: Colors.white70, fontSize: 9.5, fontWeight: FontWeight.w800),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Expanded(child: _body(s)),
-            ],
-          ),
-        );
-      },
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Expanded(child: _body(s)),
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -295,20 +311,15 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
             ),
           ],
         ),
-        Row(
-          children: [
-            const Icon(Icons.volume_down_rounded, color: DashboardTheme.inkMuted, size: 20),
-            Expanded(
-              child: Slider(
-                key: const Key('kiosk-sonos-volume'),
-                value: (selected.volume ?? 0).toDouble().clamp(0, 100),
-                min: 0,
-                max: 100,
-                onChanged: (v) => widget.service.setVolume(selected.id, v.round()),
-              ),
-            ),
-            Text('${selected.volume ?? 0}%', style: const TextStyle(color: DashboardTheme.inkMuted, fontSize: 12)),
-          ],
+        KioskVolumeSlider(
+          key: ValueKey(selected.id),
+          sliderKey: const Key('kiosk-sonos-volume'),
+          value: selected.volume ?? 0,
+          enabled: selected.supportsVolume,
+          disabledMessage: sonosVolumeDisabledMessage,
+          onStart: () => widget.service.startVolumeDrag(selected.id),
+          onPreview: (v) => widget.service.previewVolume(selected.id, v),
+          onCommit: (v) => widget.service.setVolume(selected.id, v),
         ),
         if (s.favorites.isNotEmpty) ...[
           const SizedBox(height: 4),

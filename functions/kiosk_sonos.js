@@ -15,6 +15,7 @@
 
 const crypto = require('node:crypto');
 const { KioskProxyError, signOAuthState, verifyOAuthState } = require('./kiosk_proxy');
+const { createCooldowns, logProviderFailure, providerError } = require('./kiosk_media_errors');
 
 const SONOS_AUTH_URL = 'https://api.sonos.com/login/v3/oauth';
 const SONOS_TOKEN_URL = 'https://api.sonos.com/login/v3/oauth/access';
@@ -128,6 +129,7 @@ function normalizeSonosGroups(groupsJson, details = {}) {
       isPlaying: ((d.playback && d.playback.playbackState) || g.playbackState) === 'PLAYBACK_STATE_PLAYING',
       volume: d.volume && typeof d.volume.volume === 'number' ? d.volume.volume : null,
       muted: Boolean(d.volume && d.volume.muted),
+      supportsVolume: !(d.volume && d.volume.fixed === true),
       track: track
         ? {
             title: track.name || '',
@@ -157,6 +159,7 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
   const { onCall, onRequest, HttpsError } = require('firebase-functions/v2/https');
   const region = 'europe-west2';
   const config = () => readSonosConfig(env);
+  const cooldowns = createCooldowns(KioskProxyError, 'Sonos');
   const db = () => firestore();
   const userTokenRef = (uid) => db().doc(`kioskPrivate/sonos/users/${uid}`);
   const hubRef = (hubId) => db().collection('sharedHubs').doc(hubId);
@@ -248,6 +251,11 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
       },
       body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refreshToken }),
     });
+    if (res.status === 429) throw cooldowns.limit(uid, res);
+    if (res.status >= 500 || res.status === 408) {
+      logProviderFailure('Sonos', 'refresh', res.status);
+      throw new KioskProxyError('unavailable', 'Sonos is temporarily unavailable.', { status: 'transient' });
+    }
     if (!res.ok) {
       throw new KioskProxyError('unauthenticated', 'Sonos needs reconnecting.', { status: 'reconnect' });
     }
@@ -264,8 +272,12 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
   }
 
   async function sonosFetch(uid, cfg, method, path, body) {
+    cooldowns.check(uid);
     const token = await accessToken(uid, cfg);
-    return fetch(`${SONOS_API}${path}`, {
+    cooldowns.check(uid);
+    let res;
+    try {
+      res = await fetch(`${SONOS_API}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -273,6 +285,12 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
       },
       body: body ? JSON.stringify(body) : undefined,
     });
+    } catch (_) {
+      logProviderFailure('Sonos', method, 0, 'network');
+      throw new KioskProxyError('unavailable', 'Could not reach Sonos. Please try again.', { status: 'transient' });
+    }
+    if (res.status === 429) throw cooldowns.limit(uid, res);
+    return res;
   }
 
   async function jsonOrNull(res) {
@@ -396,33 +414,63 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
         if (hhRes.status === 401) {
           return { configured: true, connected: false, reason: 'reconnect', groups: [], favorites: [], link };
         }
+        if (!hhRes.ok && hhRes.status !== 401) {
+          logProviderFailure('Sonos', 'state', hhRes.status);
+          throw new KioskProxyError('unavailable', 'Sonos is temporarily unavailable.', { status: 'transient' });
+        }
         const hh = await jsonOrNull(hhRes);
+        if (!hh) {
+          throw new KioskProxyError('unavailable', 'Sonos returned an incomplete response.', { status: 'transient' });
+        }
         const households = ((hh && hh.households) || []).map((h) => h.id).filter(Boolean);
         const requested = request.data && request.data.householdId;
         const householdId = households.includes(requested) ? requested : households[0] || null;
         if (!householdId) {
           return { configured: true, connected: true, households, householdId: null, groups: [], favorites: [], link };
         }
-        const groupsJson = await jsonOrNull(
-          await sonosFetch(accountUid, cfg, 'GET', `/households/${encodeURIComponent(householdId)}/groups`),
+        let transient = null;
+        const transientDetail = async (promise) => {
+          try {
+            const res = await promise;
+            if (!res.ok && (res.status >= 500 || res.status === 408)) {
+              throw new KioskProxyError('unavailable', 'Sonos is temporarily unavailable.', { status: 'transient' });
+            }
+            return await jsonOrNull(res);
+          } catch (error) {
+            const status = error && error.details && error.details.status;
+            if (status === 'rate_limited' || status === 'transient') {
+              if (!transient || status === 'rate_limited') transient = error;
+            }
+            return null;
+          }
+        };
+        const groupsRes = await sonosFetch(
+          accountUid, cfg, 'GET', '/households/' + encodeURIComponent(householdId) + '/groups',
         );
+        const groupsJson = await jsonOrNull(groupsRes);
+        if (!groupsRes.ok || !groupsJson) {
+          logProviderFailure('Sonos', 'groups', groupsRes.status);
+          throw new KioskProxyError('unavailable', 'Sonos is temporarily unavailable.', { status: 'transient' });
+        }
         const details = {};
         await Promise.all(
           ((groupsJson && groupsJson.groups) || []).map(async (g) => {
             const id = encodeURIComponent(g.id);
             const [playback, volume, metadata] = await Promise.all([
-              sonosFetch(accountUid, cfg, 'GET', `/groups/${id}/playback`).then(jsonOrNull).catch(() => null),
-              sonosFetch(accountUid, cfg, 'GET', `/groups/${id}/groupVolume`).then(jsonOrNull).catch(() => null),
-              sonosFetch(accountUid, cfg, 'GET', `/groups/${id}/playbackMetadata`).then(jsonOrNull).catch(() => null),
+              transientDetail(sonosFetch(accountUid, cfg, 'GET', '/groups/' + id + '/playback')),
+              transientDetail(sonosFetch(accountUid, cfg, 'GET', '/groups/' + id + '/groupVolume')),
+              transientDetail(sonosFetch(accountUid, cfg, 'GET', '/groups/' + id + '/playbackMetadata')),
             ]);
             details[g.id] = { playback, volume, metadata };
           }),
         );
+        if (transient) throw transient;
         const favorites = normalizeSonosFavorites(
-          await jsonOrNull(
-            await sonosFetch(accountUid, cfg, 'GET', `/households/${encodeURIComponent(householdId)}/favorites`),
+          await transientDetail(
+            sonosFetch(accountUid, cfg, 'GET', '/households/' + encodeURIComponent(householdId) + '/favorites'),
           ),
         );
+        if (transient) throw transient;
         return {
           configured: true,
           connected: true,
@@ -470,7 +518,18 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
         const call = sonosControlRequest(control);
         const res = await sonosFetch(account.uid, cfg, call.method, call.path, call.body);
         if (!res.ok) {
-          throw new KioskProxyError('unavailable', 'Sonos did not accept that.');
+          const info = await providerError(res);
+          logProviderFailure('Sonos', control.action, res.status, info.reason);
+          if (control.action === 'volume' && res.status === 403) {
+            throw new KioskProxyError('failed-precondition', "This speaker doesn't allow volume control from Sonos", {
+              status: 'volume_disallowed',
+              providerStatus: 403,
+            });
+          }
+          throw new KioskProxyError('unavailable', 'Sonos did not accept that.', {
+            status: res.status >= 500 ? 'transient' : 'control_rejected',
+            providerStatus: res.status,
+          });
         }
         return { ok: true };
       } catch (error) {

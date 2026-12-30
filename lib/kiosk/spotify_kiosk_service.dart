@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:cloud_functions/cloud_functions.dart';
 
+import 'kiosk_media_state.dart';
+
 /// One Spotify Connect device (speaker, phone, TV…).
 class SpotifyDevice {
   const SpotifyDevice({
@@ -10,6 +12,7 @@ class SpotifyDevice {
     required this.type,
     this.isActive = false,
     this.volumePercent,
+    this.supportsVolume = true,
   });
 
   final String id;
@@ -19,6 +22,7 @@ class SpotifyDevice {
   final String type;
   final bool isActive;
   final int? volumePercent;
+  final bool supportsVolume;
 
   SpotifyDevice copyWith({bool? isActive, int? volumePercent}) => SpotifyDevice(
     id: id,
@@ -26,6 +30,7 @@ class SpotifyDevice {
     type: type,
     isActive: isActive ?? this.isActive,
     volumePercent: volumePercent ?? this.volumePercent,
+    supportsVolume: supportsVolume,
   );
 }
 
@@ -61,6 +66,9 @@ class SpotifyPlaybackState {
     this.message,
     this.link,
     this.reason,
+    this.activeDeviceId,
+    this.activeDeviceName,
+    this.supportsVolume = true,
   });
 
   /// False while the Spotify account the kiosk uses is not linked.
@@ -80,6 +88,20 @@ class SpotifyPlaybackState {
 
   /// `not_linked`, `not_allowlisted`, `reconnect`, `not_configured`, `error`.
   final String? reason;
+  final String? activeDeviceId;
+  final String? activeDeviceName;
+  final bool supportsVolume;
+
+  String get volumeDeviceKey {
+    final account = link?.accountUid ?? '';
+    final device =
+        activeDeviceId ??
+        activeDevice?.id ??
+        activeDeviceName ??
+        activeDevice?.name ??
+        'unknown';
+    return '$account|$device';
+  }
 
   SpotifyDevice? get activeDevice {
     for (final d in devices) {
@@ -99,6 +121,7 @@ class SpotifyPlaybackState {
     String? message,
     SpotifyLinkInfo? link,
     String? reason,
+    bool? supportsVolume,
   }) => SpotifyPlaybackState(
     connected: connected ?? this.connected,
     isPlaying: isPlaying ?? this.isPlaying,
@@ -110,6 +133,9 @@ class SpotifyPlaybackState {
     message: message ?? this.message,
     link: link ?? this.link,
     reason: reason ?? this.reason,
+    activeDeviceId: activeDeviceId,
+    activeDeviceName: activeDeviceName,
+    supportsVolume: supportsVolume ?? this.supportsVolume,
   );
 }
 
@@ -420,7 +446,8 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
     required this.hubId,
     Future<dynamic> Function(String name, Map<String, dynamic> data)? call,
     bool autoPoll = true,
-  }) : _call = call ?? _firebaseCall {
+  }) : _call = call ?? _firebaseCall,
+       _autoPoll = autoPoll {
     if (autoPoll) {
       _poll = Timer.periodic(const Duration(seconds: 6), (_) => refresh());
     }
@@ -430,8 +457,23 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
   final String hubId;
   final Future<dynamic> Function(String name, Map<String, dynamic> data) _call;
   final _controller = StreamController<SpotifyPlaybackState>.broadcast();
+  final bool _autoPoll;
   Timer? _poll;
   bool _busy = false;
+  bool _refreshQueued = false;
+  bool _disposed = false;
+  int _generation = 0;
+  final _volumeHold = KioskVolumeHold();
+  final _backoff = KioskPollBackoff();
+  final _errors = KioskControlErrors();
+  final Set<String> _volumeBlocked = {};
+  int? _confirmedVolume;
+  String? _dragDeviceId;
+  String? _dragDeviceKey;
+  ({int percent, String? deviceId, String key, int generation})? _queuedVolume;
+  Future<void>? _volumeWorker;
+
+  Stream<String> get controlErrors => _errors.stream;
 
   SpotifyPlaybackState _state = const SpotifyPlaybackState(
     connected: false,
@@ -467,6 +509,7 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
   Stream<SpotifyPlaybackState> get changes => _controller.stream;
 
   void _emit(SpotifyPlaybackState next) {
+    if (_disposed) return;
     _state = next;
     if (!_controller.isClosed) _controller.add(next);
   }
@@ -489,6 +532,7 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
             type: (dm['type'] as String?) ?? '',
             isActive: dm['isActive'] == true,
             volumePercent: (dm['volumePercent'] as num?)?.toInt(),
+            supportsVolume: dm['supportsVolume'] != false,
           ),
         );
       }
@@ -515,6 +559,9 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
       message: m['message'] as String?,
       link: SpotifyLinkInfo.fromMap(m['link']),
       reason: m['reason'] as String?,
+      activeDeviceId: m['activeDeviceId'] as String?,
+      activeDeviceName: m['activeDeviceName'] as String?,
+      supportsVolume: m['supportsVolume'] != false,
     );
   }
 
@@ -530,20 +577,102 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
       if (error.code == 'unauthenticated' && status == 'reconnect') {
         return 'Spotify needs reconnecting. Link it again.';
       }
-      if (error.code == 'failed-precondition') return 'Spotify is not linked yet.';
+      if (error.code == 'failed-precondition') {
+        return 'Spotify is not linked yet.';
+      }
       return error.message ?? 'Spotify did not respond.';
     }
     return 'Spotify did not respond.';
   }
 
+  void _recordFailure(Object error) {
+    _lastRateLimited =
+        kioskErrorStatus(error) == 'rate_limited' ||
+        (error is FirebaseFunctionsException &&
+            error.code == 'resource-exhausted');
+    _backoff.fail(
+      error,
+      base: const Duration(seconds: 6),
+      onReady: _autoPoll && !_disposed ? () => unawaited(refresh()) : null,
+    );
+  }
+
+  String? get _currentDeviceId =>
+      _state.activeDeviceId ?? _state.activeDevice?.id;
+
+  void startVolumeDrag() {
+    if (!_state.supportsVolume) return;
+    _confirmedVolume ??= _state.volumePercent;
+    _volumeHold.start(_state.volumePercent);
+    _dragDeviceId = _currentDeviceId;
+    _dragDeviceKey = _state.volumeDeviceKey;
+  }
+
+  void previewVolume(int percent) {
+    if (!_state.supportsVolume) return;
+    if (!_volumeHold.dragging) startVolumeDrag();
+    final value = percent.clamp(0, 100);
+    _volumeHold.preview(value);
+    _emit(_state.copyWith(volumePercent: value));
+  }
+
   @override
   Future<void> refresh() async {
-    if (_busy) return;
+    if (_disposed || _busy || _backoff.blocked) return;
     _busy = true;
+    final generation = _generation;
+    final volumeRevision = _volumeHold.revision;
+    final heldAtStart = _volumeHold.active;
     try {
       final data = await _call('kioskSpotifyState', {'hubId': hubId});
-      _emit(parseState(data));
+      if (_disposed || generation != _generation) return;
+      if (data is! Map || data['connected'] is! bool) {
+        throw const FormatException('Invalid Spotify state');
+      }
+      var next = parseState(data);
+      _backoff.succeed();
+      final sameAccount = _state.link?.accountUid == next.link?.accountUid;
+      if (data['preservePlayback'] == true &&
+          sameAccount &&
+          _state.connected &&
+          _state.track != null) {
+        next = _state.copyWith(
+          isPlaying: next.isPlaying,
+          volumePercent: next.volumePercent,
+          link: next.link,
+        );
+      }
+      if (!next.connected || !sameAccount) {
+        _volumeHold.clear();
+        _confirmedVolume = null;
+      }
+      if (next.connected) {
+        if (!_volumeHold.active &&
+            !heldAtStart &&
+            volumeRevision == _volumeHold.revision) {
+          _confirmedVolume =
+              (data['volumePercent'] as num?)?.toInt() ?? next.volumePercent;
+        }
+        final hold = _volumeHold.value;
+        if (sameAccount && hold != null) {
+          next = next.copyWith(volumePercent: hold);
+        } else if (sameAccount &&
+            (heldAtStart || volumeRevision != _volumeHold.revision)) {
+          // This poll started before the latest volume change settled.
+          next = next.copyWith(volumePercent: _state.volumePercent);
+        }
+        if (_volumeBlocked.contains(next.volumeDeviceKey)) {
+          next = next.copyWith(supportsVolume: false);
+        }
+      }
+      _emit(next);
     } catch (error) {
+      if (_disposed || generation != _generation) return;
+      final transient = kioskTransientError(error);
+      if (transient) {
+        _recordFailure(error);
+      }
+      if (transient && _state.connected) return;
       final msg = _describe(error);
       _emit(
         SpotifyPlaybackState(
@@ -562,17 +691,86 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
       );
     } finally {
       _busy = false;
+      if (_refreshQueued && !_disposed) {
+        _refreshQueued = false;
+        unawaited(refresh());
+      }
     }
   }
 
+  Future<void> _refreshAfterControl() async {
+    if (_disposed || _backoff.blocked) return;
+    if (_busy) {
+      _refreshQueued = true;
+      return;
+    }
+    await refresh();
+  }
+
   Future<void> _control(Map<String, dynamic> payload) async {
+    if (_disposed) return;
+    final action = payload['action'];
+    final changesAccount = action == 'unlink' || action == 'selectAccount';
+    if (!changesAccount && _backoff.blocked && _lastRateLimited) {
+      _errors.add(
+        'Spotify is receiving too many requests. Please wait a moment.',
+      );
+      return;
+    }
     try {
       await _call('kioskSpotifyControl', {'hubId': hubId, ...payload});
     } catch (error) {
-      _emit(_state.copyWith(message: _describe(error)));
+      if (_disposed) return;
+      if (kioskErrorStatus(error) == 'rate_limited' ||
+          (error is FirebaseFunctionsException &&
+              error.code == 'resource-exhausted')) {
+        _recordFailure(error);
+      }
+      _errors.add(_controlMessage(error));
+      return;
+    }
+    if (_disposed) return;
+    if (changesAccount || action == 'transfer') {
+      _generation++;
+      _volumeHold.clear();
+      _queuedVolume = null;
+      _confirmedVolume = null;
+      _dragDeviceId = null;
+      _dragDeviceKey = null;
+    }
+    if (changesAccount) {
+      _emit(
+        SpotifyPlaybackState(
+          connected: false,
+          isPlaying: false,
+          track: null,
+          position: Duration.zero,
+          volumePercent: 0,
+          devices: const [],
+          message: 'Checking Spotify…',
+          link: _state.link,
+        ),
+      );
     }
     await Future<void>.delayed(const Duration(milliseconds: 400));
-    await refresh();
+    if (changesAccount && _backoff.blocked) {
+      // The previous account's cooldown must not prevent loading the new one.
+      if (_lastRateLimited) _backoff.dispose();
+    }
+    await _refreshAfterControl();
+  }
+
+  bool _lastRateLimited = false;
+
+  String _controlMessage(Object error) {
+    final status = kioskErrorStatus(error);
+    if (status == 'volume_disallowed') return spotifyVolumeDisabledMessage;
+    if (status == 'not_allowlisted' ||
+        status == 'not_configured' ||
+        status == 'reconnect') {
+      return _describe(error);
+    }
+    return kioskControlErrorMessage(error, 'Spotify');
   }
 
   @override
@@ -583,9 +781,93 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
   Future<void> next() => _control({'action': 'next'});
   @override
   Future<void> previous() => _control({'action': 'previous'});
+
   @override
-  Future<void> setVolume(int percent) =>
-      _control({'action': 'volume', 'volumePercent': percent.clamp(0, 100)});
+  Future<void> setVolume(int percent) {
+    if (_disposed) return Future<void>.value();
+    final key = _volumeHold.dragging && _dragDeviceKey != null
+        ? _dragDeviceKey!
+        : _state.volumeDeviceKey;
+    if (!_state.supportsVolume || _volumeBlocked.contains(key)) {
+      _volumeHold.clear();
+      return Future<void>.value();
+    }
+    final deviceId = _volumeHold.dragging ? _dragDeviceId : _currentDeviceId;
+    final value = percent.clamp(0, 100);
+    _confirmedVolume ??= _state.volumePercent;
+    _volumeHold.release(value);
+    _emit(_state.copyWith(volumePercent: value));
+    _queuedVolume = (
+      percent: value,
+      deviceId: deviceId,
+      key: key,
+      generation: _generation,
+    );
+    if (_volumeWorker != null) return _volumeWorker!;
+    _volumeHold.beginRequest();
+    final done = Completer<void>();
+    _volumeWorker = done.future;
+    unawaited(() async {
+      try {
+        await _sendQueuedVolumes();
+      } finally {
+        _volumeHold.endRequest();
+        _volumeWorker = null;
+        done.complete();
+      }
+    }());
+    return done.future;
+  }
+
+  Future<void> _sendQueuedVolumes() async {
+    while (_queuedVolume != null && !_disposed) {
+      final request = _queuedVolume!;
+      _queuedVolume = null;
+      if (request.generation != _generation) continue;
+      try {
+        if (_volumeBlocked.contains(request.key)) continue;
+        if (_backoff.blocked && _lastRateLimited) {
+          throw _LocalRateLimit();
+        }
+        await _call('kioskSpotifyControl', {
+          'hubId': hubId,
+          'action': 'volume',
+          'volumePercent': request.percent,
+          if (request.deviceId != null && request.deviceId!.isNotEmpty)
+            'deviceId': request.deviceId,
+        });
+        if (_disposed || request.generation != _generation) continue;
+        _confirmedVolume = request.percent;
+      } catch (error) {
+        if (_disposed || request.generation != _generation) continue;
+        final status = kioskErrorStatus(error);
+        if (error is! _LocalRateLimit &&
+            (status == 'rate_limited' ||
+                (error is FirebaseFunctionsException &&
+                    error.code == 'resource-exhausted'))) {
+          _recordFailure(error);
+        }
+        if (status == 'volume_disallowed') {
+          _volumeBlocked.add(request.key);
+        }
+        if (_queuedVolume == null && !_volumeHold.dragging) {
+          final previous = _confirmedVolume ?? _state.volumePercent;
+          _volumeHold.value = previous;
+          _emit(_state.copyWith(volumePercent: previous));
+        }
+        if (status == 'volume_disallowed' &&
+            _state.volumeDeviceKey == request.key) {
+          _emit(_state.copyWith(supportsVolume: false));
+        }
+        _errors.add(
+          error is _LocalRateLimit
+              ? 'Spotify is receiving too many requests. Please wait a moment.'
+              : _controlMessage(error),
+        );
+      }
+    }
+  }
+
   @override
   Future<void> transferTo(String deviceId) =>
       _control({'action': 'transfer', 'deviceId': deviceId});
@@ -607,7 +889,7 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
       final data = _map(await _call('kioskSpotifyAuthStart', {'hubId': hubId}));
       return data['url'] as String?;
     } catch (error) {
-      _emit(_state.copyWith(message: _describe(error)));
+      if (!_disposed) _errors.add(_controlMessage(error));
       return null;
     }
   }
@@ -622,7 +904,13 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
 
   @override
   void dispose() {
+    _disposed = true;
     _poll?.cancel();
+    _volumeHold.clear();
+    _backoff.dispose();
+    _errors.dispose();
     _controller.close();
   }
 }
+
+class _LocalRateLimit implements Exception {}

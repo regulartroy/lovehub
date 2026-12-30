@@ -20,6 +20,12 @@
 //   until they exist the Spotify/Hive endpoints answer 503 not_configured.
 
 const crypto = require('node:crypto');
+const {
+  VOLUME_DISALLOWED_MESSAGE,
+  providerError,
+  createCooldowns,
+  logProviderFailure,
+} = require('./kiosk_media_errors');
 
 const SPOTIFY_AUTH_URL = 'https://accounts.spotify.com/authorize';
 const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token';
@@ -96,6 +102,12 @@ function parseSpotifyControl(data) {
       throw new KioskProxyError('invalid-argument', 'Volume must be 0–100.');
     }
     out.volumePercent = Math.round(v);
+    if (data.deviceId !== undefined && data.deviceId !== null && data.deviceId !== '') {
+      if (typeof data.deviceId !== 'string') {
+        throw new KioskProxyError('invalid-argument', 'Invalid speaker.');
+      }
+      out.deviceId = data.deviceId;
+    }
   }
   if (action === 'transfer') {
     if (typeof data.deviceId !== 'string' || !data.deviceId) {
@@ -117,11 +129,13 @@ function spotifyControlRequest(control) {
       return { method: 'POST', path: '/me/player/next' };
     case 'previous':
       return { method: 'POST', path: '/me/player/previous' };
-    case 'volume':
-      return {
-        method: 'PUT',
-        path: `/me/player/volume?volume_percent=${control.volumePercent}`,
-      };
+    case 'volume': {
+      const query = new URLSearchParams({
+        volume_percent: String(Math.round(control.volumePercent)),
+      });
+      if (control.deviceId) query.set('device_id', control.deviceId);
+      return { method: 'PUT', path: '/me/player/volume?' + query.toString() };
+    }
     case 'transfer':
       return {
         method: 'PUT',
@@ -136,9 +150,23 @@ function spotifyControlRequest(control) {
 /** Normalises Spotify's /me/player response for the kiosk panel. */
 function normalizeSpotifyState(player, devices) {
   const item = player && player.item;
+  const list = (devices && devices.devices) || [];
+  const device = (player && player.device) || list.find((d) => d.is_active) || null;
+  const listed = device && list.find(
+    (d) => (device.id && d.id === device.id) || (!device.id && d.is_active),
+  );
+  const supportsVolume = !(
+    (device && device.supports_volume === false) ||
+    (listed && listed.supports_volume === false) ||
+    (player && player.actions && player.actions.disallows &&
+      player.actions.disallows.set_volume === true)
+  );
   return {
     connected: true,
     isPlaying: Boolean(player && player.is_playing),
+    activeDeviceId: device && typeof device.id === 'string' ? device.id : null,
+    activeDeviceName: device && device.name ? device.name : null,
+    supportsVolume,
     positionMs: (player && player.progress_ms) || 0,
     volumePercent:
       player && player.device && typeof player.device.volume_percent === 'number'
@@ -162,6 +190,7 @@ function normalizeSpotifyState(player, devices) {
       type: d.type,
       isActive: Boolean(d.is_active),
       volumePercent: d.volume_percent,
+      supportsVolume: d.supports_volume !== false,
     })),
   };
 }
@@ -242,6 +271,10 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
   const { onCall, onRequest, HttpsError } = require('firebase-functions/v2/https');
   const region = 'europe-west2';
   const config = () => readKioskConfig(env);
+  const cooldowns = createCooldowns(KioskProxyError, 'Spotify');
+  const accountKey = (account) => account.kind === 'legacy'
+    ? 'legacy:' + account.hubId
+    : 'user:' + account.uid;
 
   const NOT_ALLOWLISTED =
     'Spotify has not allowed this account yet. Ask Tom to add your Spotify email to LoveHub.';
@@ -386,6 +419,11 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
         refresh_token: tokens.refreshToken,
       }),
     });
+    if (res.status === 429) throw cooldowns.limit(accountKey(account), res);
+    if (res.status >= 500 || res.status === 408) {
+      logProviderFailure('Spotify', 'refresh', res.status);
+      throw new KioskProxyError('unavailable', 'Spotify is temporarily unavailable.', { status: 'transient' });
+    }
     if (!res.ok) {
       throw new KioskProxyError('unauthenticated', 'Spotify needs reconnecting.', { status: 'reconnect' });
     }
@@ -401,8 +439,13 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
   }
 
   async function spotifyFetch(account, cfg, method, path, body) {
+    const key = accountKey(account);
+    cooldowns.check(key);
     const token = await spotifyAccessToken(account, cfg);
-    return fetch(`${SPOTIFY_API}${path}`, {
+    cooldowns.check(key);
+    let res;
+    try {
+      res = await fetch(`${SPOTIFY_API}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -410,6 +453,12 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
       },
       body: body ? JSON.stringify(body) : undefined,
     });
+    } catch (_) {
+      logProviderFailure('Spotify', method, 0, 'network');
+      throw new KioskProxyError('unavailable', 'Could not reach Spotify. Please try again.', { status: 'transient' });
+    }
+    if (res.status === 429) throw cooldowns.limit(key, res);
+    return res;
   }
 
   function notAllowlistedError() {
@@ -607,9 +656,32 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
             message: 'Spotify needs reconnecting.',
           };
         }
-        const playerJson = player.status === 200 ? await player.json() : null;
-        const devicesJson = devices.ok ? await devices.json() : null;
+        for (const res of [player, devices]) {
+          if (res.status !== 200 && res.status !== 204) {
+            logProviderFailure('Spotify', 'state', res.status);
+            throw new KioskProxyError('unavailable', 'Spotify is temporarily unavailable.', {
+              status: 'transient',
+              providerStatus: res.status,
+            });
+          }
+        }
+        let playerJson;
+        let devicesJson;
+        try {
+          playerJson = player.status === 200 ? await player.json() : null;
+          devicesJson = devices.status === 200 ? await devices.json() : null;
+          if ((player.status === 200 && (!playerJson || typeof playerJson !== 'object')) ||
+              (devices.status === 200 && (!devicesJson || typeof devicesJson !== 'object'))) {
+            throw new Error('Invalid Spotify response');
+          }
+        } catch (_) {
+          throw new KioskProxyError('unavailable', 'Spotify returned an incomplete response.', { status: 'transient' });
+        }
         const state = normalizeSpotifyState(playerJson, devicesJson);
+        if (playerJson && playerJson.is_playing && !playerJson.item) {
+          // Ads or unavailable items: keep the last known track on the client.
+          state.preservePlayback = true;
+        }
         if (!state.track && !state.message) {
           state.message = playerJson ? null : 'Nothing playing';
         }
@@ -626,7 +698,11 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
         const { account } = await playbackAccount(request);
         const devices = await spotifyFetch(account, cfg, 'GET', '/me/player/devices');
         if (devices.status === 403) throw notAllowlistedError();
-        const json = devices.ok ? await devices.json() : null;
+        if (!devices.ok) {
+          logProviderFailure('Spotify', 'devices', devices.status);
+          throw new KioskProxyError('unavailable', 'Could not load Spotify speakers.', { status: 'transient' });
+        }
+        const json = devices.status === 204 ? null : await devices.json();
         return { devices: normalizeSpotifyState(null, json).devices };
       } catch (error) {
         throw wrap(error);
@@ -668,9 +744,45 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
         const control = parseSpotifyControl(data);
         const call = spotifyControlRequest(control);
         const res = await spotifyFetch(account, cfg, call.method, call.path, call.body);
-        if (res.status === 403) throw notAllowlistedError();
-        if (!res.ok && res.status !== 404) {
-          throw new KioskProxyError('unavailable', 'Spotify did not accept that.');
+        if (!res.ok) {
+          const info = await providerError(res);
+          logProviderFailure('Spotify', control.action, res.status, info.reason);
+          if (res.status === 403) {
+            if (control.action === 'volume' &&
+                (info.reason === 'VOLUME_CONTROL_DISALLOW' || /volume/i.test(info.message))) {
+              throw new KioskProxyError('failed-precondition', VOLUME_DISALLOWED_MESSAGE, {
+                status: 'volume_disallowed',
+                reason: info.reason || 'VOLUME_CONTROL_DISALLOW',
+                providerStatus: 403,
+              });
+            }
+            if (/not registered|developer dashboard/i.test(info.message)) {
+              throw notAllowlistedError();
+            }
+            if (info.reason === 'PREMIUM_REQUIRED') {
+              throw new KioskProxyError('failed-precondition', 'Spotify Premium is required to control playback.', {
+                status: 'control_rejected',
+                providerStatus: 403,
+              });
+            }
+            throw new KioskProxyError('failed-precondition', 'Spotify does not allow that on this speaker.', {
+              status: 'control_rejected',
+              providerStatus: 403,
+            });
+          }
+          if (res.status === 401) {
+            throw new KioskProxyError('unauthenticated', 'Spotify needs reconnecting.', { status: 'reconnect' });
+          }
+          if (res.status === 404) {
+            throw new KioskProxyError('failed-precondition', 'No active Spotify speaker. Choose a speaker and try again.', {
+              status: 'no_active_device',
+              providerStatus: 404,
+            });
+          }
+          throw new KioskProxyError('unavailable', 'Spotify did not accept that.', {
+            status: res.status >= 500 ? 'transient' : 'control_rejected',
+            providerStatus: res.status,
+          });
         }
         return { ok: true };
       } catch (error) {

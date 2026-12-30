@@ -9,11 +9,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../kiosk/hive_kiosk_service.dart';
 import '../../kiosk/kiosk_events.dart';
+import '../../kiosk/kiosk_media_state.dart';
 import '../../kiosk/kiosk_link_launcher.dart';
 import '../../kiosk/kiosk_route.dart';
 import '../../kiosk/kiosk_wake_lock.dart';
 import '../../kiosk/sonos_kiosk_service.dart';
 import '../../kiosk/spotify_kiosk_service.dart';
+import 'kiosk_media_controls.dart';
 import 'sonos_panel.dart';
 import '../../main.dart' show AuthGate;
 import '../../services/home_feed_logic.dart';
@@ -1103,56 +1105,61 @@ class _SpotifyPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<SpotifyPlaybackState>(
-      stream: service.changes,
-      initialData: service.state,
-      builder: (context, snap) {
-        final s = snap.data ?? service.state;
-        return _GlassPanel(
-          tint: _spotifyGreen,
-          padding: EdgeInsets.all(compact ? 10 : 14),
-          child: LayoutBuilder(
-            builder: (context, box) => FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.topCenter,
-              child: SizedBox(
-                width: box.maxWidth,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _PanelHeader(
-                      icon: Icons.music_note_rounded,
-                      label: 'SPOTIFY HOUSE',
-                      tint: _spotifyGreen,
-                      trailing: service.isDemo
-                          ? const _DemoBadge(tint: _spotifyGreen)
-                          : null,
-                    ),
-                    if (!service.isDemo) ...[
-                      const SizedBox(height: 6),
-                      _SpotifyAccountBar(service: service, state: s),
+    return KioskControlErrorListener(
+      errors: service is ProxySpotifyKioskService
+          ? (service as ProxySpotifyKioskService).controlErrors
+          : null,
+      child: StreamBuilder<SpotifyPlaybackState>(
+        stream: service.changes,
+        initialData: service.state,
+        builder: (context, snap) {
+          final s = snap.data ?? service.state;
+          return _GlassPanel(
+            tint: _spotifyGreen,
+            padding: EdgeInsets.all(compact ? 10 : 14),
+            child: LayoutBuilder(
+              builder: (context, box) => FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  width: box.maxWidth,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _PanelHeader(
+                        icon: Icons.music_note_rounded,
+                        label: 'SPOTIFY HOUSE',
+                        tint: _spotifyGreen,
+                        trailing: service.isDemo
+                            ? const _DemoBadge(tint: _spotifyGreen)
+                            : null,
+                      ),
+                      if (!service.isDemo) ...[
+                        const SizedBox(height: 6),
+                        _SpotifyAccountBar(service: service, state: s),
+                      ],
+                      SizedBox(height: compact ? 6 : 10),
+                      if (!service.isDemo && !s.connected)
+                        _spotifyUnlinked(s)
+                      else ...[
+                        _nowPlaying(s),
+                        const SizedBox(height: 6),
+                        _progress(s),
+                        SizedBox(height: compact ? 4 : 8),
+                        _transport(s),
+                        _volume(s),
+                        _deviceRow(context, s),
+                        const SizedBox(height: 4),
+                        _presets(),
+                      ],
                     ],
-                    SizedBox(height: compact ? 6 : 10),
-                    if (!service.isDemo && !s.connected)
-                      _spotifyUnlinked(s)
-                    else ...[
-                      _nowPlaying(s),
-                      const SizedBox(height: 6),
-                      _progress(s),
-                    SizedBox(height: compact ? 4 : 8),
-                    _transport(s),
-                    _volume(s),
-                    _deviceRow(context, s),
-                    const SizedBox(height: 4),
-                    _presets(),
-                    ],
-                  ],
+                  ),
                 ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
@@ -1333,45 +1340,27 @@ class _SpotifyPanel extends StatelessWidget {
   }
 
   Widget _volume(SpotifyPlaybackState s) {
-    return Row(
-      children: [
-        Icon(
-          s.volumePercent == 0
-              ? Icons.volume_off_rounded
-              : Icons.volume_down_rounded,
-          color: DashboardTheme.inkMuted,
-          size: 20,
-        ),
-        Expanded(
-          child: SliderTheme(
-            data: const SliderThemeData(
-              trackHeight: 4,
-              thumbShape: RoundSliderThumbShape(enabledThumbRadius: 10),
-              overlayShape: RoundSliderOverlayShape(overlayRadius: 22),
-            ),
-            child: Slider(
-              key: const Key('kiosk-spotify-volume'),
-              value: s.volumePercent.toDouble().clamp(0, 100),
-              min: 0,
-              max: 100,
-              activeColor: _spotifyGreen,
-              inactiveColor: Colors.white.withValues(alpha: 0.14),
-              onChanged: (v) => service.setVolume(v.round()),
-            ),
-          ),
-        ),
-        SizedBox(
-          width: 36,
-          child: Text(
-            '${s.volumePercent}%',
-            textAlign: TextAlign.right,
-            style: const TextStyle(
-              color: DashboardTheme.inkMuted,
-              fontSize: 12,
-            ),
-          ),
-        ),
-      ],
+    final live = service;
+    return KioskVolumeSlider(
+      sliderKey: const Key('kiosk-spotify-volume'),
+      value: s.volumePercent,
+      enabled: s.supportsVolume,
+      disabledMessage: spotifyVolumeDisabledMessage,
+      themed: true,
+      activeColor: _spotifyGreen,
+      onStart: () {
+        if (live is ProxySpotifyKioskService) live.startVolumeDrag();
+      },
+      onPreview: (v) {
+        if (live is ProxySpotifyKioskService) {
+          live.previewVolume(v);
+        } else {
+          unawaited(live.setVolume(v));
+        }
+      },
+      onCommit: (v) {
+        if (live is ProxySpotifyKioskService) unawaited(live.setVolume(v));
+      },
     );
   }
 
