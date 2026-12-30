@@ -177,3 +177,10 @@ Object.assign(
   exports,
   require('./kiosk_proxy').createKioskFunctions({ assertHubMember, firestore }),
 );
+
+// LoveHub home-kiosk Sonos proxy (per-user Sonos linking). Answers
+// not_configured until SONOS_CLIENT_ID / SONOS_CLIENT_SECRET are set.
+Object.assign(
+  exports,
+  require('./kiosk_sonos').createSonosFunctions({ assertHubMember, firestore }),
+);

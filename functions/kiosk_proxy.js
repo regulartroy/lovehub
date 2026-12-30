@@ -512,7 +512,7 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
         return;
       }
       const verified = verifyOAuthState(req.query.state, cfg.oauthStateSecret);
-      if (!verified || typeof req.query.code !== 'string') {
+      if (!verified || verified.hubId !== 'user' || typeof req.query.code !== 'string') {
         res.status(400).send(htmlPage('Spotify link expired', 'Spotify link expired or invalid. Start again from LoveHub.'));
         return;
       }

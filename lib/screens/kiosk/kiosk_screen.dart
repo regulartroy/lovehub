@@ -10,7 +10,9 @@ import '../../kiosk/hive_kiosk_service.dart';
 import '../../kiosk/kiosk_events.dart';
 import '../../kiosk/kiosk_link_launcher.dart';
 import '../../kiosk/kiosk_wake_lock.dart';
+import '../../kiosk/sonos_kiosk_service.dart';
 import '../../kiosk/spotify_kiosk_service.dart';
+import 'sonos_panel.dart';
 import '../../main.dart' show AuthGate;
 import '../../services/home_feed_logic.dart';
 import '../../services/home_feed_weather.dart';
@@ -178,6 +180,7 @@ class KioskScreen extends StatefulWidget {
     this.loadWeather,
     this.spotify,
     this.hive,
+    this.sonos,
     this.clock,
     this.initialNightMode,
   });
@@ -191,6 +194,9 @@ class KioskScreen extends StatefulWidget {
   /// Hive stays on the interactive demo until Hive is connected.
   final SpotifyKioskService? spotify;
   final HiveKioskService? hive;
+
+  /// Override for tests. Defaults to the live per-user Sonos proxy.
+  final SonosKioskService? sonos;
   final DateTime Function()? clock;
   final bool? initialNightMode;
 
@@ -202,6 +208,9 @@ class _KioskScreenState extends State<KioskScreen> {
   late final SpotifyKioskService _spotify =
       widget.spotify ?? ProxySpotifyKioskService(hubId: widget.hubId);
   late final HiveKioskService _hive = widget.hive ?? DemoHiveKioskService();
+  late final SonosKioskService _sonos =
+      widget.sonos ?? SonosKioskService(hubId: widget.hubId);
+  late bool _showHive = widget.hive != null;
   late final DateTime Function() _clock = widget.clock ?? DateTime.now;
 
   Timer? _clockTimer;
@@ -288,6 +297,7 @@ class _KioskScreenState extends State<KioskScreen> {
     _weatherTimer?.cancel();
     if (widget.spotify == null) _spotify.dispose();
     if (widget.hive == null) _hive.dispose();
+    if (widget.sonos == null) _sonos.dispose();
     super.dispose();
   }
 
@@ -388,7 +398,7 @@ class _KioskScreenState extends State<KioskScreen> {
                 SizedBox(width: short ? 8 : 12),
                 Expanded(
                   flex: 11,
-                  child: _HivePanel(service: _hive, compact: short),
+                  child: _rightPanel(compact: short),
                 ),
               ],
             ),
@@ -427,10 +437,37 @@ class _KioskScreenState extends State<KioskScreen> {
           const SizedBox(height: 10),
           SizedBox(
             height: 440,
-            child: _HivePanel(service: _hive, compact: true),
+            child: _rightPanel(compact: true),
           ),
         ],
       ),
+    );
+  }
+
+  /// Third panel: Sonos (live, per-user) with a small switch to the Hive
+  /// demo while Hive is not connected.
+  Widget _rightPanel({required bool compact}) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: _showHive
+              ? _HivePanel(service: _hive, compact: compact)
+              : SonosPanel(service: _sonos, compact: compact),
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton(
+            key: const Key('kiosk-toggle-hive'),
+            onPressed: () => setState(() => _showHive = !_showHive),
+            style: TextButton.styleFrom(
+              foregroundColor: DashboardTheme.inkMuted,
+              visualDensity: VisualDensity.compact,
+            ),
+            child: Text(_showHive ? 'Show Sonos' : 'Show Hive demo'),
+          ),
+        ),
+      ],
     );
   }
 
