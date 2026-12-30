@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -9,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../kiosk/hive_kiosk_service.dart';
 import '../../kiosk/kiosk_events.dart';
 import '../../kiosk/kiosk_link_launcher.dart';
+import '../../kiosk/kiosk_route.dart';
 import '../../kiosk/kiosk_wake_lock.dart';
 import '../../kiosk/sonos_kiosk_service.dart';
 import '../../kiosk/spotify_kiosk_service.dart';
@@ -22,6 +24,38 @@ import '../dashboard_screen.dart';
 const _spotifyGreen = Color(0xFF1ED760);
 const _hiveOrange = Color(0xFFFFB74D);
 const _nightKey = 'lovehub.kiosk.night';
+
+/// Returns to LoveHub. A direct /#/kiosk link creates an initial kiosk route
+/// below the named kiosk route, so exiting a direct link replaces the stack.
+void exitKiosk(
+  BuildContext context, {
+  WidgetBuilder? dashboardBuilder,
+  WidgetBuilder? homeBuilder,
+}) {
+  final nav = Navigator.of(context);
+  final route = ModalRoute.of(context);
+  final fromApp = route?.settings.arguments == kKioskFromApp;
+
+  if (nav.canPop() && fromApp) {
+    nav.pop();
+    if (dashboardBuilder != null) {
+      nav.push(MaterialPageRoute<void>(builder: dashboardBuilder));
+    }
+    return;
+  }
+
+  if (kIsWeb) clearKioskPath();
+  nav.pushAndRemoveUntil(
+    MaterialPageRoute<void>(
+      settings: const RouteSettings(name: '/'),
+      builder: homeBuilder ?? (_) => const AuthGate(),
+    ),
+    (_) => false,
+  );
+  if (dashboardBuilder != null) {
+    nav.push(MaterialPageRoute<void>(builder: dashboardBuilder));
+  }
+}
 
 /// Signs the kiosk in through the normal LoveHub gate, then shows the deck
 /// for the user's active hub.
@@ -94,6 +128,13 @@ class _KioskSignIn extends StatelessWidget {
                 foregroundColor: Colors.black,
               ),
             ),
+            const SizedBox(height: 8),
+            TextButton.icon(
+              onPressed: () => exitKiosk(context),
+              icon: const Icon(Icons.arrow_back_rounded, size: 18),
+              label: const Text('Back to LoveHub'),
+              style: TextButton.styleFrom(foregroundColor: Colors.white70),
+            ),
           ],
         ),
       ),
@@ -126,6 +167,15 @@ class _KioskMessage extends StatelessWidget {
                 fontSize: 16,
               ),
             ),
+            if (!spinner) ...[
+              const SizedBox(height: 12),
+              TextButton.icon(
+                onPressed: () => exitKiosk(context),
+                icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                label: const Text('Back to LoveHub'),
+                style: TextButton.styleFrom(foregroundColor: Colors.white70),
+              ),
+            ],
           ],
         ),
       ),
@@ -302,23 +352,17 @@ class _KioskScreenState extends State<KioskScreen> {
   }
 
   void _openLoveHub({bool dashboard = false}) {
-    final nav = Navigator.of(context);
-    if (nav.canPop()) {
-      nav.pop();
-      return;
-    }
-    nav.pushReplacement(
-      MaterialPageRoute(
-        builder: (_) => dashboard
-            ? DashboardScreen(
-                visibleHubs: [
-                  MapEntry(widget.hubId, <String, dynamic>{
-                    'name': widget.hubName,
-                  }),
-                ],
-              )
-            : const AuthGate(),
-      ),
+    exitKiosk(
+      context,
+      dashboardBuilder: dashboard
+          ? (_) => DashboardScreen(
+              visibleHubs: [
+                MapEntry(widget.hubId, <String, dynamic>{
+                  'name': widget.hubName,
+                }),
+              ],
+            )
+          : null,
     );
   }
 
@@ -396,10 +440,7 @@ class _KioskScreenState extends State<KioskScreen> {
                   child: _SpotifyPanel(service: _spotify, compact: short),
                 ),
                 SizedBox(width: short ? 8 : 12),
-                Expanded(
-                  flex: 11,
-                  child: _rightPanel(compact: short),
-                ),
+                Expanded(flex: 11, child: _rightPanel(compact: short)),
               ],
             ),
           ),
@@ -435,10 +476,7 @@ class _KioskScreenState extends State<KioskScreen> {
             child: _SpotifyPanel(service: _spotify, compact: true),
           ),
           const SizedBox(height: 10),
-          SizedBox(
-            height: 440,
-            child: _rightPanel(compact: true),
-          ),
+          SizedBox(height: 440, child: _rightPanel(compact: true)),
         ],
       ),
     );
@@ -768,12 +806,42 @@ class _TopBar extends StatelessWidget {
           color: DashboardTheme.accent,
         ),
         const SizedBox(width: 6),
-        _RoundButton(
-          key: const Key('kiosk-open-lovehub'),
-          icon: Icons.favorite_rounded,
-          tooltip: 'Open LoveHub',
-          onTap: onOpenLoveHub,
-          color: DashboardTheme.accent,
+        Tooltip(
+          message: 'Back to LoveHub',
+          child: Material(
+            key: const Key('kiosk-open-lovehub'),
+            color: Colors.white.withValues(alpha: 0.07),
+            borderRadius: BorderRadius.circular(24),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(24),
+              onTap: onOpenLoveHub,
+              child: const SizedBox(
+                height: 48,
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 12),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.arrow_back_rounded,
+                        size: 20,
+                        color: Colors.white70,
+                      ),
+                      SizedBox(width: 4),
+                      Text(
+                        'Exit',
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         ),
       ],
     );
@@ -1902,7 +1970,10 @@ class _SpotifyAccountBarState extends State<_SpotifyAccountBar>
                       : Icons.radio_button_off,
                   color: _spotifyGreen,
                 ),
-                title: Text(m.name, style: const TextStyle(color: Colors.white)),
+                title: Text(
+                  m.name,
+                  style: const TextStyle(color: Colors.white),
+                ),
                 subtitle: Text(
                   m.linked
                       ? 'Linked${m.spotifyDisplayName == null ? '' : ' as ${m.spotifyDisplayName}'}'

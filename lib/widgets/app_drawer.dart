@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../screens/manage_hub_screen.dart';
-import '../screens/dashboard_screen.dart';
-import '../screens/kiosk/kiosk_screen.dart';
+import 'dashboard_chooser.dart';
+import '../kiosk/kiosk_route.dart';
 import '../screens/invite_screen.dart';
 import '../screens/sharing_screen.dart';
 import '../screens/add_friend_screen.dart';
@@ -283,23 +283,18 @@ class AppDrawer extends StatelessWidget {
               );
             },
           ),
-          ListTile(
-            leading: const Icon(Icons.monitor, color: Colors.purple),
-            title: const Text('Enter Dashboard Mode'),
-            onTap: () {
-              Navigator.pop(context);
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => DashboardScreen(
-                    // Dashboard now only opens for the currently active workspace!
-                    visibleHubs: joinedHubs.entries
-                        .where((e) => e.key == activeHubId)
-                        .toList(),
-                  ),
-                ),
-              );
-            },
+          Builder(
+            builder: (tileContext) => ListTile(
+              leading: const Icon(Icons.monitor, color: Colors.purple),
+              title: const Text('Enter Dashboard Mode'),
+              onTap: () => showDashboardChooser(
+                tileContext,
+                closeDrawer: true,
+                visibleHubs: joinedHubs.entries
+                    .where((e) => e.key == activeHubId)
+                    .toList(),
+              ),
+            ),
           ),
 
           ListTile(
@@ -308,9 +303,10 @@ class AppDrawer extends StatelessWidget {
             subtitle: const Text('Landscape deck for the Pixel 7'),
             onTap: () {
               Navigator.pop(context);
-              Navigator.push(
+              Navigator.pushNamed(
                 context,
-                MaterialPageRoute(builder: (_) => const KioskGate()),
+                kKioskRouteName,
+                arguments: kKioskFromApp,
               );
             },
           ),

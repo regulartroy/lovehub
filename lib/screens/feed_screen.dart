@@ -6,7 +6,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:intl/intl.dart';
 
-import 'dashboard_screen.dart';
+import '../widgets/dashboard_chooser.dart';
 import 'manage_hub_screen.dart';
 import 'food_screen.dart';
 import '../repositories/rota_repository.dart';
@@ -511,17 +511,8 @@ class _FeedScreenState extends State<FeedScreen> {
 
     return Scaffold(
       backgroundColor: Colors.white,
-      floatingActionButton: FloatingActionButton(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        elevation: 4,
-        tooltip: 'Open Dashboard',
-        onPressed: () => Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => DashboardScreen(visibleHubs: widget.visibleHubs),
-          ),
-        ),
-        child: const Icon(Icons.tv),
+      floatingActionButton: DashboardChooserButton(
+        visibleHubs: widget.visibleHubs,
       ),
 
       body: StreamBuilder<Map<String, dynamic>?>(
