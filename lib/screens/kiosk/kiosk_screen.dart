@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../kiosk/hive_kiosk_service.dart';
 import '../../kiosk/kiosk_events.dart';
+import '../../kiosk/kiosk_link_launcher.dart';
 import '../../kiosk/kiosk_wake_lock.dart';
 import '../../kiosk/spotify_kiosk_service.dart';
 import '../../main.dart' show AuthGate;
@@ -186,7 +187,8 @@ class KioskScreen extends StatefulWidget {
   final Stream<List<KioskEvent>> events;
   final Future<FeedWeather?> Function()? loadWeather;
 
-  /// Overrides for tests. Defaults are the interactive demo services.
+  /// Overrides for tests. Spotify defaults to the live per-user proxy;
+  /// Hive stays on the interactive demo until Hive is connected.
   final SpotifyKioskService? spotify;
   final HiveKioskService? hive;
   final DateTime Function()? clock;
@@ -198,7 +200,7 @@ class KioskScreen extends StatefulWidget {
 
 class _KioskScreenState extends State<KioskScreen> {
   late final SpotifyKioskService _spotify =
-      widget.spotify ?? DemoSpotifyKioskService();
+      widget.spotify ?? ProxySpotifyKioskService(hubId: widget.hubId);
   late final HiveKioskService _hive = widget.hive ?? DemoHiveKioskService();
   late final DateTime Function() _clock = widget.clock ?? DateTime.now;
 
@@ -1021,16 +1023,24 @@ class _SpotifyPanel extends StatelessWidget {
                           ? const _DemoBadge(tint: _spotifyGreen)
                           : null,
                     ),
+                    if (!service.isDemo) ...[
+                      const SizedBox(height: 6),
+                      _SpotifyAccountBar(service: service, state: s),
+                    ],
                     SizedBox(height: compact ? 6 : 10),
-                    _nowPlaying(s),
-                    const SizedBox(height: 6),
-                    _progress(s),
+                    if (!service.isDemo && !s.connected)
+                      _spotifyUnlinked(s)
+                    else ...[
+                      _nowPlaying(s),
+                      const SizedBox(height: 6),
+                      _progress(s),
                     SizedBox(height: compact ? 4 : 8),
                     _transport(s),
                     _volume(s),
                     _deviceRow(context, s),
                     const SizedBox(height: 4),
                     _presets(),
+                    ],
                   ],
                 ),
               ),
@@ -1038,6 +1048,39 @@ class _SpotifyPanel extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+
+
+  Widget _spotifyUnlinked(SpotifyPlaybackState s) {
+    final link = s.link;
+    final account = link?.accountDisplayName ?? link?.accountName;
+    String text;
+    if (s.reason == 'not_allowlisted') {
+      text = spotifyNotAllowlistedMessage;
+    } else if (s.reason == 'reconnect') {
+      text = 'Spotify needs reconnecting.';
+    } else if (link != null && !link.accountLinked && link.accountUid != null && link.accountUid != link.meUid) {
+      text = '${account ?? 'That person'} has not linked Spotify yet.';
+    } else if (s.message != null && s.reason == 'error') {
+      text = s.message!;
+    } else {
+      text = 'Link your Spotify to control the house music from here.';
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 18),
+      child: Column(
+        children: [
+          const Icon(Icons.music_off_rounded, color: _spotifyGreen, size: 36),
+          const SizedBox(height: 8),
+          Text(
+            text,
+            key: const Key('kiosk-spotify-status'),
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white, fontSize: 14),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1673,6 +1716,264 @@ class _HivePanel extends StatelessWidget {
             ],
           ),
         ],
+      ],
+    );
+  }
+}
+
+/// Link / unlink / account picker for the live per-user Spotify panel.
+class _SpotifyAccountBar extends StatefulWidget {
+  const _SpotifyAccountBar({required this.service, required this.state});
+
+  final SpotifyKioskService service;
+  final SpotifyPlaybackState state;
+
+  @override
+  State<_SpotifyAccountBar> createState() => _SpotifyAccountBarState();
+}
+
+class _SpotifyAccountBarState extends State<_SpotifyAccountBar>
+    with WidgetsBindingObserver {
+  bool _working = false;
+
+  ProxySpotifyKioskService? get _proxy =>
+      widget.service is ProxySpotifyKioskService
+      ? widget.service as ProxySpotifyKioskService
+      : null;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Coming back from the Spotify tab: pick up the new link straight away.
+    if (state == AppLifecycleState.resumed) widget.service.refresh();
+  }
+
+  Future<void> _link() async {
+    final proxy = _proxy;
+    if (proxy == null) return;
+    setState(() => _working = true);
+    final url = await proxy.startLink();
+    if (!mounted) return;
+    setState(() => _working = false);
+    if (url == null) return;
+    final opened = openKioskLinkPage(url);
+    if (!opened && mounted) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Link Spotify'),
+          content: SelectableText(url),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+    }
+    if (mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Finish signing in to Spotify in the new tab, then come back here.',
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _unlink() async {
+    final proxy = _proxy;
+    if (proxy == null) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Unlink your Spotify?'),
+        content: const Text(
+          'This removes your own Spotify link from LoveHub. '
+          'You can link it again at any time.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Unlink'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await proxy.unlinkMine();
+  }
+
+  Future<void> _pickAccount() async {
+    final proxy = _proxy;
+    final link = widget.state.link;
+    if (proxy == null || link == null) return;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: DashboardTheme.surface,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(14),
+              child: Text(
+                'Which Spotify account should the kiosk use?',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            ListTile(
+              key: const Key('kiosk-spotify-account-default'),
+              leading: Icon(
+                link.selectedUid == null
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_off,
+                color: _spotifyGreen,
+              ),
+              title: const Text(
+                'Whoever is signed in on the kiosk',
+                style: TextStyle(color: Colors.white),
+              ),
+              onTap: () => Navigator.pop(ctx, ''),
+            ),
+            for (final m in link.members)
+              ListTile(
+                key: Key('kiosk-spotify-account-${m.uid}'),
+                leading: Icon(
+                  link.selectedUid == m.uid
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_off,
+                  color: _spotifyGreen,
+                ),
+                title: Text(m.name, style: const TextStyle(color: Colors.white)),
+                subtitle: Text(
+                  m.linked
+                      ? 'Linked${m.spotifyDisplayName == null ? '' : ' as ${m.spotifyDisplayName}'}'
+                      : 'Not linked yet',
+                  style: const TextStyle(color: DashboardTheme.inkMuted),
+                ),
+                onTap: () => Navigator.pop(ctx, m.uid),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null) return;
+    await proxy.selectAccount(choice.isEmpty ? null : choice);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final link = widget.state.link;
+    final meLinked = link?.meLinked ?? false;
+    final accountLabel = link == null
+        ? null
+        : (link.accountDisplayName ?? link.accountName);
+    final using = link == null
+        ? ''
+        : link.selectedUid == null
+        ? 'Using the signed-in account'
+        : 'Kiosk uses ${link.accountName ?? 'a hub member'}';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                meLinked
+                    ? 'Your Spotify: ${link?.meDisplayName ?? 'linked'}'
+                    : 'Your Spotify: not linked',
+                key: const Key('kiosk-spotify-me'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: DashboardTheme.inkMuted,
+                  fontSize: 12,
+                ),
+              ),
+            ),
+            if (!meLinked)
+              TextButton(
+                key: const Key('kiosk-spotify-link'),
+                onPressed: _working ? null : _link,
+                style: TextButton.styleFrom(foregroundColor: _spotifyGreen),
+                child: const Text('Link my Spotify'),
+              )
+            else
+              TextButton(
+                key: const Key('kiosk-spotify-unlink'),
+                onPressed: _unlink,
+                style: TextButton.styleFrom(
+                  foregroundColor: DashboardTheme.inkMuted,
+                ),
+                child: const Text('Unlink'),
+              ),
+            if (meLinked && widget.state.reason == 'reconnect')
+              TextButton(
+                onPressed: _working ? null : _link,
+                style: TextButton.styleFrom(foregroundColor: _spotifyGreen),
+                child: const Text('Relink'),
+              ),
+          ],
+        ),
+        if (link != null && link.members.isNotEmpty)
+          InkWell(
+            key: const Key('kiosk-spotify-account-picker'),
+            onTap: _pickAccount,
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.switch_account_rounded,
+                    size: 16,
+                    color: _spotifyGreen,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      accountLabel == null || accountLabel.isEmpty
+                          ? using
+                          : '$using · $accountLabel',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: DashboardTheme.inkMuted,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  const Icon(
+                    Icons.expand_more_rounded,
+                    size: 16,
+                    color: DashboardTheme.inkMuted,
+                  ),
+                ],
+              ),
+            ),
+          ),
       ],
     );
   }

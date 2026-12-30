@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:cloud_functions/cloud_functions.dart';
+
 /// One Spotify Connect device (speaker, phone, TV…).
 class SpotifyDevice {
   const SpotifyDevice({
@@ -57,9 +59,11 @@ class SpotifyPlaybackState {
     required this.devices,
     this.shuffle = false,
     this.message,
+    this.link,
+    this.reason,
   });
 
-  /// False while the house Spotify account is not linked through the proxy.
+  /// False while the Spotify account the kiosk uses is not linked.
   final bool connected;
   final bool isPlaying;
   final SpotifyTrack? track;
@@ -70,6 +74,12 @@ class SpotifyPlaybackState {
 
   /// Short status line for the panel (errors, "nothing playing").
   final String? message;
+
+  /// Which LoveHub users have linked Spotify (live proxy only).
+  final SpotifyLinkInfo? link;
+
+  /// `not_linked`, `not_allowlisted`, `reconnect`, `not_configured`, `error`.
+  final String? reason;
 
   SpotifyDevice? get activeDevice {
     for (final d in devices) {
@@ -87,6 +97,8 @@ class SpotifyPlaybackState {
     List<SpotifyDevice>? devices,
     bool? shuffle,
     String? message,
+    SpotifyLinkInfo? link,
+    String? reason,
   }) => SpotifyPlaybackState(
     connected: connected ?? this.connected,
     isPlaying: isPlaying ?? this.isPlaying,
@@ -96,6 +108,8 @@ class SpotifyPlaybackState {
     devices: devices ?? this.devices,
     shuffle: shuffle ?? this.shuffle,
     message: message ?? this.message,
+    link: link ?? this.link,
+    reason: reason ?? this.reason,
   );
 }
 
@@ -321,47 +335,294 @@ class DemoSpotifyKioskService implements SpotifyKioskService {
   }
 }
 
-/// Calls the LoveHub backend proxy. Not wired on the preview yet: the
-/// proxy functions are in the branch but not deployed, so [connect] reports
-/// "not connected" and the kiosk stays in demo mode.
+/// One hub member and whether they have linked their own Spotify.
+class SpotifyMemberLink {
+  const SpotifyMemberLink({
+    required this.uid,
+    required this.name,
+    required this.linked,
+    this.spotifyDisplayName,
+  });
+
+  final String uid;
+  final String name;
+  final bool linked;
+  final String? spotifyDisplayName;
+}
+
+/// Per-user Spotify linking summary returned by `kioskSpotifyState`.
+class SpotifyLinkInfo {
+  const SpotifyLinkInfo({
+    required this.meUid,
+    required this.meLinked,
+    this.meDisplayName,
+    this.selectedUid,
+    this.accountUid,
+    this.accountName,
+    this.accountDisplayName,
+    this.accountLinked = false,
+    this.members = const [],
+  });
+
+  final String meUid;
+  final bool meLinked;
+  final String? meDisplayName;
+
+  /// Hub pointer (`sharedHubs/{hubId}.kioskSpotifyUid`), null = signed-in user.
+  final String? selectedUid;
+  final String? accountUid;
+  final String? accountName;
+  final String? accountDisplayName;
+  final bool accountLinked;
+  final List<SpotifyMemberLink> members;
+
+  static SpotifyLinkInfo? fromMap(dynamic raw) {
+    if (raw is! Map) return null;
+    final me = raw['me'] is Map ? raw['me'] as Map : const {};
+    final account = raw['account'] is Map ? raw['account'] as Map : null;
+    final members = <SpotifyMemberLink>[];
+    if (raw['members'] is List) {
+      for (final m in raw['members'] as List) {
+        if (m is! Map || m['uid'] is! String) continue;
+        members.add(
+          SpotifyMemberLink(
+            uid: m['uid'] as String,
+            name: (m['name'] as String?) ?? 'Member',
+            linked: m['linked'] == true,
+            spotifyDisplayName: m['spotifyDisplayName'] as String?,
+          ),
+        );
+      }
+    }
+    return SpotifyLinkInfo(
+      meUid: (me['uid'] as String?) ?? '',
+      meLinked: me['linked'] == true,
+      meDisplayName: me['displayName'] as String?,
+      selectedUid: raw['selectedUid'] as String?,
+      accountUid: account?['uid'] as String?,
+      accountName: account?['name'] as String?,
+      accountDisplayName: account?['displayName'] as String?,
+      accountLinked: account?['linked'] == true,
+      members: members,
+    );
+  }
+}
+
+/// Message shown when Spotify refuses an account that is not on the
+/// developer app's allowlist.
+const spotifyNotAllowlistedMessage =
+    'Ask Tom to add your Spotify email to LoveHub.';
+
+/// Calls the LoveHub backend proxy (`kioskSpotify*` Cloud Functions), which
+/// holds each user's Spotify tokens server-side.
 class ProxySpotifyKioskService implements SpotifyKioskService {
-  ProxySpotifyKioskService({required this.hubId, DemoSpotifyKioskService? fallback})
-    : _fallback = fallback ?? DemoSpotifyKioskService(autoTick: false);
+  ProxySpotifyKioskService({
+    required this.hubId,
+    Future<dynamic> Function(String name, Map<String, dynamic> data)? call,
+    bool autoPoll = true,
+  }) : _call = call ?? _firebaseCall {
+    if (autoPoll) {
+      _poll = Timer.periodic(const Duration(seconds: 6), (_) => refresh());
+    }
+    unawaited(refresh());
+  }
 
   final String hubId;
-  final DemoSpotifyKioskService _fallback;
+  final Future<dynamic> Function(String name, Map<String, dynamic> data) _call;
+  final _controller = StreamController<SpotifyPlaybackState>.broadcast();
+  Timer? _poll;
+  bool _busy = false;
 
-  /// Callable names the proxy will expose (see docs/kiosk-setup.md).
-  static const stateCallable = 'kioskSpotifyState';
-  static const controlCallable = 'kioskSpotifyControl';
+  SpotifyPlaybackState _state = const SpotifyPlaybackState(
+    connected: false,
+    isPlaying: false,
+    track: null,
+    position: Duration.zero,
+    volumePercent: 0,
+    devices: [],
+    message: 'Checking Spotify…',
+  );
 
-  @override
-  bool get isDemo => true;
-
-  @override
-  SpotifyPlaybackState get state => _fallback.state;
-
-  @override
-  Stream<SpotifyPlaybackState> get changes => _fallback.changes;
-
-  @override
-  Future<void> refresh() => _fallback.refresh();
-  @override
-  Future<void> play() => _fallback.play();
-  @override
-  Future<void> pause() => _fallback.pause();
-  @override
-  Future<void> next() => _fallback.next();
-  @override
-  Future<void> previous() => _fallback.previous();
-  @override
-  Future<void> setVolume(int percent) => _fallback.setVolume(percent);
-  @override
-  Future<void> transferTo(String deviceId) => _fallback.transferTo(deviceId);
-  @override
-  Future<void> applyPreset(SpotifyPreset preset) =>
-      _fallback.applyPreset(preset);
+  static Future<dynamic> _firebaseCall(
+    String name,
+    Map<String, dynamic> data,
+  ) async {
+    final functions = FirebaseFunctions.instanceFor(region: 'europe-west2');
+    final result = await functions
+        .httpsCallable(
+          name,
+          options: HttpsCallableOptions(timeout: const Duration(seconds: 25)),
+        )
+        .call<dynamic>(data);
+    return result.data;
+  }
 
   @override
-  void dispose() => _fallback.dispose();
+  bool get isDemo => false;
+
+  @override
+  SpotifyPlaybackState get state => _state;
+
+  @override
+  Stream<SpotifyPlaybackState> get changes => _controller.stream;
+
+  void _emit(SpotifyPlaybackState next) {
+    _state = next;
+    if (!_controller.isClosed) _controller.add(next);
+  }
+
+  static Map<String, dynamic> _map(dynamic v) =>
+      v is Map ? v.map((k, val) => MapEntry(k.toString(), val)) : {};
+
+  static SpotifyPlaybackState parseState(dynamic raw) {
+    final m = _map(raw);
+    final t = m['track'] is Map ? _map(m['track']) : null;
+    final devices = <SpotifyDevice>[];
+    if (m['devices'] is List) {
+      for (final d in m['devices'] as List) {
+        if (d is! Map || d['id'] is! String) continue;
+        final dm = _map(d);
+        devices.add(
+          SpotifyDevice(
+            id: dm['id'] as String,
+            name: (dm['name'] as String?) ?? 'Speaker',
+            type: (dm['type'] as String?) ?? '',
+            isActive: dm['isActive'] == true,
+            volumePercent: (dm['volumePercent'] as num?)?.toInt(),
+          ),
+        );
+      }
+    }
+    return SpotifyPlaybackState(
+      connected: m['connected'] == true,
+      isPlaying: m['isPlaying'] == true,
+      track: t == null
+          ? null
+          : SpotifyTrack(
+              title: (t['title'] as String?) ?? '',
+              artist: (t['artist'] as String?) ?? '',
+              album: (t['album'] as String?) ?? '',
+              duration: Duration(
+                milliseconds: (t['durationMs'] as num?)?.toInt() ?? 0,
+              ),
+              artUrl: t['artUrl'] as String?,
+            ),
+      position: Duration(
+        milliseconds: (m['positionMs'] as num?)?.toInt() ?? 0,
+      ),
+      volumePercent: (m['volumePercent'] as num?)?.toInt() ?? 0,
+      devices: devices,
+      message: m['message'] as String?,
+      link: SpotifyLinkInfo.fromMap(m['link']),
+      reason: m['reason'] as String?,
+    );
+  }
+
+  String _describe(Object error) {
+    if (error is FirebaseFunctionsException) {
+      final details = error.details;
+      final status = details is Map ? details['status'] : null;
+      if (status == 'not_allowlisted') return spotifyNotAllowlistedMessage;
+      if (status == 'not_configured' || error.code == 'unavailable' &&
+          (error.message ?? '').contains('not configured')) {
+        return 'Spotify is not set up on the server yet.';
+      }
+      if (error.code == 'unauthenticated' && status == 'reconnect') {
+        return 'Spotify needs reconnecting. Link it again.';
+      }
+      if (error.code == 'failed-precondition') return 'Spotify is not linked yet.';
+      return error.message ?? 'Spotify did not respond.';
+    }
+    return 'Spotify did not respond.';
+  }
+
+  @override
+  Future<void> refresh() async {
+    if (_busy) return;
+    _busy = true;
+    try {
+      final data = await _call('kioskSpotifyState', {'hubId': hubId});
+      _emit(parseState(data));
+    } catch (error) {
+      final msg = _describe(error);
+      _emit(
+        SpotifyPlaybackState(
+          connected: false,
+          isPlaying: false,
+          track: null,
+          position: Duration.zero,
+          volumePercent: _state.volumePercent,
+          devices: const [],
+          message: msg,
+          link: _state.link,
+          reason: msg == spotifyNotAllowlistedMessage
+              ? 'not_allowlisted'
+              : 'error',
+        ),
+      );
+    } finally {
+      _busy = false;
+    }
+  }
+
+  Future<void> _control(Map<String, dynamic> payload) async {
+    try {
+      await _call('kioskSpotifyControl', {'hubId': hubId, ...payload});
+    } catch (error) {
+      _emit(_state.copyWith(message: _describe(error)));
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    await refresh();
+  }
+
+  @override
+  Future<void> play() => _control({'action': 'play'});
+  @override
+  Future<void> pause() => _control({'action': 'pause'});
+  @override
+  Future<void> next() => _control({'action': 'next'});
+  @override
+  Future<void> previous() => _control({'action': 'previous'});
+  @override
+  Future<void> setVolume(int percent) =>
+      _control({'action': 'volume', 'volumePercent': percent.clamp(0, 100)});
+  @override
+  Future<void> transferTo(String deviceId) =>
+      _control({'action': 'transfer', 'deviceId': deviceId});
+
+  @override
+  Future<void> applyPreset(SpotifyPreset preset) async {
+    final target = _state.devices.where(
+      (d) => d.name.toLowerCase() == preset.deviceName.toLowerCase(),
+    );
+    if (target.isNotEmpty) {
+      await transferTo(target.first.id);
+    }
+    await setVolume(preset.volumePercent);
+  }
+
+  /// Starts linking the signed-in user's own Spotify. Returns the URL.
+  Future<String?> startLink() async {
+    try {
+      final data = _map(await _call('kioskSpotifyAuthStart', {'hubId': hubId}));
+      return data['url'] as String?;
+    } catch (error) {
+      _emit(_state.copyWith(message: _describe(error)));
+      return null;
+    }
+  }
+
+  /// Removes the signed-in user's own Spotify link.
+  Future<void> unlinkMine() => _control({'action': 'unlink'});
+
+  /// Chooses which member's linked account this hub's kiosk controls.
+  /// Null means "whoever is signed in on the kiosk".
+  Future<void> selectAccount(String? uid) =>
+      _control({'action': 'selectAccount', 'accountUid': uid});
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    _controller.close();
+  }
 }
