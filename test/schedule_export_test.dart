@@ -474,6 +474,130 @@ void main() {
       expect(ics, contains('CATEGORIES:BIRTHDAY'));
       expect(ics, isNot(contains('tom@')));
     });
+
+    test('ICS includes the London end date of every all-day event', () {
+      final cases = [
+        // Wedding trip: 1–3 January 2027.
+        [
+          '2027-01-01T00:00:00Z',
+          '2027-01-03T01:00:00Z',
+          '20270101',
+          '20270104',
+        ],
+        // Midnight, 01:00 and 23:59 all include the end date in the app.
+        [
+          '2027-01-01T00:00:00Z',
+          '2027-01-03T00:00:00Z',
+          '20270101',
+          '20270104',
+        ],
+        [
+          '2027-01-01T00:00:00Z',
+          '2027-01-03T23:59:00Z',
+          '20270101',
+          '20270104',
+        ],
+        [
+          '2027-01-01T00:00:00Z',
+          '2027-01-01T00:00:00Z',
+          '20270101',
+          '20270102',
+        ],
+        [
+          '2027-01-01T00:00:00Z',
+          '2027-01-01T23:59:00Z',
+          '20270101',
+          '20270102',
+        ],
+        [
+          '2027-01-01T01:00:00Z',
+          '2026-12-31T00:00:00Z',
+          '20270101',
+          '20270102',
+        ],
+        // Year, leap-day and both daylight-saving transitions.
+        [
+          '2026-12-31T00:00:00Z',
+          '2026-12-31T23:59:00Z',
+          '20261231',
+          '20270101',
+        ],
+        [
+          '2028-02-28T00:00:00Z',
+          '2028-02-29T01:00:00Z',
+          '20280228',
+          '20280301',
+        ],
+        [
+          '2027-03-27T00:00:00Z',
+          '2027-03-28T00:00:00Z',
+          '20270327',
+          '20270329',
+        ],
+        [
+          '2027-10-30T23:00:00Z',
+          '2027-10-31T01:00:00Z',
+          '20271031',
+          '20271101',
+        ],
+        // 23:30 UTC is 00:30 the next day in London during BST.
+        [
+          '2027-07-09T23:00:00Z',
+          '2027-07-11T23:30:00Z',
+          '20270710',
+          '20270713',
+        ],
+      ];
+
+      for (final c in cases) {
+        final snapshot = ScheduleSnapshot(
+          generatedAt: DateTime.utc(2026, 12, 30),
+          windowStart: const LondonDate(2026, 12, 30),
+          windowEnd: const LondonDate(2028, 3, 1),
+          events: [
+            event(
+              start: DateTime.parse(c[0]),
+              end: DateTime.parse(c[1]),
+              allDay: true,
+            ),
+          ],
+          days: const [],
+        );
+        final ics = renderScheduleIcs(snapshot);
+        expect(
+          ics,
+          contains(
+            'DTSTART;VALUE=DATE:${c[2]}\r\nDTEND;VALUE=DATE:${c[3]}\r\n',
+          ),
+          reason: '${c[0]} to ${c[1]}',
+        );
+      }
+    });
+
+    test('expanded summer birthdays remain single-day events', () {
+      final snapshot = buildScheduleSnapshot(
+        generatedAt: DateTime.utc(2027, 7, 28),
+        window: const LondonWindow(
+          start: LondonDate(2027, 7, 28),
+          end: LondonDate(2027, 7, 28),
+        ),
+        events: const [],
+        birthdays: const [
+          StoredBirthday(id: 'b1', name: 'Maria', month: 7, day: 28),
+        ],
+      );
+      final ics = renderScheduleIcs(snapshot);
+      expect(
+        ics,
+        contains(
+          'DTSTART;VALUE=DATE:20270728\r\nDTEND;VALUE=DATE:20270729\r\n',
+        ),
+      );
+      expect(
+        snapshot.events.single.toJson()['end'],
+        '2027-07-29T00:00:00+01:00',
+      );
+    });
   });
 
   group('readme', () {

@@ -65,7 +65,7 @@ class ExportEvent {
     required this.category,
     required this.tentative,
     required this.source,
-  });
+  }) : _expandedBirthday = false;
 
   final String id;
   final String title;
@@ -76,6 +76,22 @@ class ExportEvent {
   final ExportCategory category;
   final bool tentative;
   final String source;
+
+  // Expanded birthday records end at the next London midnight, but the app
+  // shows a birthday only on the day itself. Not included in schedule.json.
+  final bool _expandedBirthday;
+
+  const ExportEvent._birthday({
+    required this.id,
+    required this.title,
+    required this.start,
+    required this.end,
+  }) : allDay = true,
+       person = ExportPerson.shared,
+       category = ExportCategory.birthday,
+       tentative = false,
+       source = 'birthday',
+       _expandedBirthday = true;
 
   Map<String, Object> toJson() => {
     'id': id,
@@ -496,16 +512,11 @@ List<ExportEvent> expandBirthdays(
           ? '$name (${year - birthday.year!})'
           : name;
       events.add(
-        ExportEvent(
+        ExportEvent._birthday(
           id: 'bday_${birthday.id}_$year',
           title: title,
           start: start,
           end: end,
-          allDay: true,
-          person: ExportPerson.shared,
-          category: ExportCategory.birthday,
-          tentative: false,
-          source: 'birthday',
         ),
       );
     }
@@ -619,8 +630,13 @@ String renderScheduleIcs(ScheduleSnapshot snapshot) {
     lines.add('DTSTAMP:$stamp');
     if (event.allDay) {
       final start = londonCivilDate(event.start);
-      var end = londonCivilDate(event.end);
-      if (end.compareTo(start) <= 0) end = start.addDays(1);
+      // The app includes the whole end date, even when the end is midnight.
+      // iCalendar DTEND is exclusive, so write the following calendar day.
+      var lastDay = event._expandedBirthday
+          ? start
+          : londonCivilDate(event.end);
+      if (lastDay < start) lastDay = start;
+      final end = lastDay.addDays(1);
       lines.add('DTSTART;VALUE=DATE:${_icsDate(start)}');
       lines.add('DTEND;VALUE=DATE:${_icsDate(end)}');
     } else {
