@@ -23,6 +23,8 @@ import 'widgets/undo_snackbar.dart';
 import 'widgets/web_update_host.dart';
 import 'services/hub_collection.dart';
 import 'services/hub_scope.dart';
+import 'kiosk/kiosk_route.dart';
+import 'screens/kiosk/kiosk_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -92,7 +94,12 @@ class _LovehubAppState extends State<LovehubApp> {
           elevation: 0,
         ),
       ),
-      home: const AuthGate(),
+      // The home kiosk opens straight from /#/kiosk or /kiosk. Every other
+      // URL keeps the normal sign-in gate.
+      home: isKioskLocation(Uri.base) ? const KioskGate() : const AuthGate(),
+      routes: {
+        kKioskRouteName: (_) => const KioskGate(),
+      },
     );
   }
 }
