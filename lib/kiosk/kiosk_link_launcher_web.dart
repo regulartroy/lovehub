@@ -21,3 +21,18 @@ bool openKioskLinkPage(String url) {
     return false;
   }
 }
+
+/// Clears a direct /kiosk path so reloading stays in the main app.
+void clearKioskPath() {
+  try {
+    final segments = Uri.base.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (segments.isEmpty || segments.last.toLowerCase() != 'kiosk') return;
+    final history = globalContext.getProperty<JSObject>('history'.toJS);
+    history.callMethod<JSAny?>(
+      'replaceState'.toJS,
+      history.getProperty<JSAny?>('state'.toJS),
+      ''.toJS,
+      '/#/'.toJS,
+    );
+  } catch (_) {}
+}

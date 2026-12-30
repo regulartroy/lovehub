@@ -21,3 +21,6 @@ bool isKioskLocation(Uri uri) {
 }
 
 const String kKioskRouteName = '/kiosk';
+
+/// Route argument marking a kiosk launched from inside the main app.
+const String kKioskFromApp = 'lovehub.kiosk.fromApp';
