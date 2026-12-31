@@ -159,3 +159,104 @@ class _KioskVolumeSliderState extends State<KioskVolumeSlider> {
     );
   }
 }
+
+/// Shared header for the home-control panels: service icon, the linked
+/// account name (or the service name when nothing is linked), and either a
+/// `Link <service>` button or a gear menu with Change account / Unlink.
+class KioskAccountHeader extends StatelessWidget {
+  const KioskAccountHeader({
+    super.key,
+    required this.service,
+    required this.icon,
+    required this.tint,
+    required this.linked,
+    required this.accountName,
+    required this.onLink,
+    required this.onUnlink,
+    this.busy = false,
+    this.canLink = true,
+    this.trailing,
+    this.nameKey,
+    this.linkKey,
+    this.menuKey,
+    this.unlinkKey,
+  });
+
+  final String service;
+  final IconData icon;
+  final Color tint;
+  final bool linked;
+  final String? accountName;
+  final VoidCallback onLink;
+  final VoidCallback onUnlink;
+  final bool busy;
+
+  /// False when linking is impossible (e.g. Sonos not configured, demo).
+  final bool canLink;
+  final Widget? trailing;
+  final Key? nameKey;
+  final Key? linkKey;
+  final Key? menuKey;
+  final Key? unlinkKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final name = accountName?.trim() ?? '';
+    final label = linked ? (name.isEmpty ? service : name) : service;
+    return Row(
+      children: [
+        Icon(icon, color: tint, size: 20),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            label,
+            key: nameKey,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+        if (trailing != null) ...[trailing!, const SizedBox(width: 4)],
+        if (linked)
+          PopupMenuButton<String>(
+            key: menuKey,
+            tooltip: '$service settings',
+            icon: const Icon(Icons.settings_rounded, color: Colors.white70),
+            color: const Color(0xFF1C1C24),
+            onSelected: (value) {
+              if (value == 'change') onLink();
+              if (value == 'unlink') onUnlink();
+            },
+            itemBuilder: (context) => [
+              const PopupMenuItem(
+                value: 'change',
+                child: Text(
+                  'Change account',
+                  style: TextStyle(color: Colors.white),
+                ),
+              ),
+              PopupMenuItem(
+                key: unlinkKey,
+                value: 'unlink',
+                child: const Text(
+                  'Unlink',
+                  style: TextStyle(color: Colors.white),
+                ),
+              ),
+            ],
+          )
+        else if (canLink)
+          TextButton(
+            key: linkKey,
+            onPressed: busy ? null : onLink,
+            style: TextButton.styleFrom(foregroundColor: tint),
+            child: Text('Link $service'),
+          ),
+      ],
+    );
+  }
+}

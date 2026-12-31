@@ -116,7 +116,6 @@ void main() {
             todayMin: 3,
             rainChance: 20,
           ),
-          events: const Stream.empty(),
         ),
       ),
     );
@@ -308,8 +307,6 @@ void main() {
     );
     final n = SonosKioskService(hubId: 'hub', call: b.call, autoPoll: false);
     await mount(tester, s, n);
-    await tester.tap(find.byKey(const Key('kiosk-toggle-hive')));
-    await tester.pump();
     final finder = find.byKey(const Key('kiosk-sonos-volume'));
     expect(finder, findsOneWidget);
     final slider = tester.widget<Slider>(finder);

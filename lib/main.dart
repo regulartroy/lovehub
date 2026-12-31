@@ -97,9 +97,7 @@ class _LovehubAppState extends State<LovehubApp> {
       // The home kiosk opens straight from /#/kiosk or /kiosk. Every other
       // URL keeps the normal sign-in gate.
       home: isKioskLocation(Uri.base) ? const KioskGate() : const AuthGate(),
-      routes: {
-        kKioskRouteName: (_) => const KioskGate(),
-      },
+      routes: {kKioskRouteName: (_) => const KioskGate()},
     );
   }
 }
@@ -668,18 +666,12 @@ class _MainScreenState extends State<MainScreen>
                 HubScoped(
                   hubId: _activeHubId,
                   section: 'finance',
-                  child: FinanceScreen(
-                    user: _user!,
-                    visibleHubs: _visibleHubs,
-                  ),
+                  child: FinanceScreen(user: _user!, visibleHubs: _visibleHubs),
                 ),
                 HubScoped(
                   hubId: _activeHubId,
                   section: 'gallery',
-                  child: GalleryScreen(
-                    user: _user!,
-                    visibleHubs: _visibleHubs,
-                  ),
+                  child: GalleryScreen(user: _user!, visibleHubs: _visibleHubs),
                 ),
                 HubScoped(
                   hubId: _activeHubId,

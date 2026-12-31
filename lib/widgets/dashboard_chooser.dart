@@ -227,9 +227,7 @@ class _ChoiceContent extends StatelessWidget {
         ),
       ),
       subtitle: Text(
-        dashboard
-            ? 'Schedule, photos and more'
-            : 'Agenda, weather and music',
+        dashboard ? 'Schedule, photos and more' : 'Agenda, weather and music',
         style: const TextStyle(color: Colors.black54),
       ),
       trailing: const Icon(Icons.chevron_right, color: Colors.black45),

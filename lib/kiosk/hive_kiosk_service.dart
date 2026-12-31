@@ -114,7 +114,9 @@ class HiveZone {
       targetTemp: (raw['targetTemp'] as num?)?.toDouble() ?? 20,
       mode: HiveHeatingMode.fromWire(raw['mode']),
       heatingOn: raw['heatingOn'] == true,
-      boostEndsAt: boostEndsRaw is String ? DateTime.tryParse(boostEndsRaw) : null,
+      boostEndsAt: boostEndsRaw is String
+          ? DateTime.tryParse(boostEndsRaw)
+          : null,
       boostMinutesRemaining: (raw['boostMinutesRemaining'] as num?)?.toInt(),
       online: raw['online'] != false,
     );
@@ -847,12 +849,11 @@ class DemoHiveKioskService implements HiveKioskService {
           ),
         );
       case HiveHeatingMode.off:
-        _emit(
-          _state.copyWith(mode: mode, targetTemp: 5, clearBoostEnd: true),
-        );
+        _emit(_state.copyWith(mode: mode, targetTemp: 5, clearBoostEnd: true));
       case HiveHeatingMode.schedule:
       case HiveHeatingMode.manual:
-        final target = _state.mode == HiveHeatingMode.off && _state.targetTemp <= 5
+        final target =
+            _state.mode == HiveHeatingMode.off && _state.targetTemp <= 5
             ? 20.5
             : _state.targetTemp;
         _emit(
@@ -863,7 +864,8 @@ class DemoHiveKioskService implements HiveKioskService {
 
   @override
   Future<void> boostHeating(int minutes, {double? targetTemp}) async {
-    final boosted = targetTemp ?? (_state.targetTemp < 22 ? 22.0 : _state.targetTemp);
+    final boosted =
+        targetTemp ?? (_state.targetTemp < 22 ? 22.0 : _state.targetTemp);
     _emit(
       _state.copyWith(
         mode: HiveHeatingMode.boost,

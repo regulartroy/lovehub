@@ -15,6 +15,7 @@ import '../../kiosk/kiosk_link_launcher.dart';
 import '../../kiosk/kiosk_route.dart';
 import '../../kiosk/kiosk_wake_lock.dart';
 import '../../kiosk/sonos_kiosk_service.dart';
+import '../../kiosk/spotify_hub_session.dart';
 import '../../kiosk/spotify_kiosk_service.dart';
 import 'kiosk_media_controls.dart';
 import 'sonos_panel.dart';
@@ -214,7 +215,6 @@ class _KioskHubLoader extends StatelessWidget {
           key: ValueKey('kiosk:${hub.id}'),
           hubId: hub.id,
           hubName: hub.name,
-          events: watchHubKioskEvents(hub.id),
           loadWeather: () => fetchHomeFeedWeather(user.uid),
         );
       },
@@ -222,13 +222,12 @@ class _KioskHubLoader extends StatelessWidget {
   }
 }
 
-/// Always-on landscape home command deck.
+/// Home controls screen: Spotify, Sonos and Hive for the hub.
 class KioskScreen extends StatefulWidget {
   const KioskScreen({
     super.key,
     required this.hubId,
     required this.hubName,
-    required this.events,
     this.loadWeather,
     this.spotify,
     this.hive,
@@ -239,7 +238,6 @@ class KioskScreen extends StatefulWidget {
 
   final String hubId;
   final String hubName;
-  final Stream<List<KioskEvent>> events;
   final Future<FeedWeather?> Function()? loadWeather;
 
   /// Overrides for tests. Spotify defaults to the live per-hub proxy;
@@ -257,13 +255,15 @@ class KioskScreen extends StatefulWidget {
 }
 
 class _KioskScreenState extends State<KioskScreen> {
+  /// Shared with the dashboard so the hub has a single Spotify poller.
   late final SpotifyKioskService _spotify =
-      widget.spotify ?? ProxySpotifyKioskService(hubId: widget.hubId);
+      widget.spotify ?? SpotifyHubSessions.acquire(widget.hubId);
+
+  /// Live per-hub Hive unless a test supplies its own service.
   late final HiveKioskService _hive =
       widget.hive ?? ProxyHiveKioskService(hubId: widget.hubId);
   late final SonosKioskService _sonos =
       widget.sonos ?? SonosKioskService(hubId: widget.hubId);
-  late bool _showHive = widget.hive != null;
   late final DateTime Function() _clock = widget.clock ?? DateTime.now;
 
   Timer? _clockTimer;
@@ -348,7 +348,9 @@ class _KioskScreenState extends State<KioskScreen> {
   void dispose() {
     _clockTimer?.cancel();
     _weatherTimer?.cancel();
-    if (widget.spotify == null) _spotify.dispose();
+    if (widget.spotify == null) {
+      SpotifyHubSessions.release(widget.hubId, _spotify);
+    }
     if (widget.hive == null) _hive.dispose();
     if (widget.sonos == null) _sonos.dispose();
     super.dispose();
@@ -414,36 +416,26 @@ class _KioskScreenState extends State<KioskScreen> {
 
   Widget _landscape(Size size) {
     final short = size.height < 480;
+    final gap = short ? 8.0 : 12.0;
     return Padding(
       padding: EdgeInsets.all(short ? 8 : 14),
       child: Column(
         children: [
-          _TopBar(
-            now: _now,
-            weather: _weather,
-            hubName: widget.hubName,
-            night: _night,
-            awake: _awake,
-            wakeSupported: _wakeSupported,
-            compact: short,
-            onNight: _toggleNight,
-            onAwake: _toggleAwake,
-            onOpenLoveHub: () => _openLoveHub(),
-            onOpenDashboard: () => _openLoveHub(dashboard: true),
-          ),
-          SizedBox(height: short ? 8 : 12),
+          _topBar(compact: short, stacked: false),
+          SizedBox(height: gap),
           Expanded(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(flex: 10, child: _agendaPanel(compact: short)),
-                SizedBox(width: short ? 8 : 12),
                 Expanded(
-                  flex: 11,
                   child: _SpotifyPanel(service: _spotify, compact: short),
                 ),
-                SizedBox(width: short ? 8 : 12),
-                Expanded(flex: 11, child: _rightPanel(compact: short)),
+                SizedBox(width: gap),
+                Expanded(
+                  child: SonosPanel(service: _sonos, compact: short),
+                ),
+                SizedBox(width: gap),
+                Expanded(child: _hiveSlot(compact: short)),
               ],
             ),
           ),
@@ -457,75 +449,44 @@ class _KioskScreenState extends State<KioskScreen> {
       padding: const EdgeInsets.all(12),
       child: Column(
         children: [
-          _TopBar(
-            now: _now,
-            weather: _weather,
-            hubName: widget.hubName,
-            night: _night,
-            awake: _awake,
-            wakeSupported: _wakeSupported,
-            compact: true,
-            stacked: true,
-            onNight: _toggleNight,
-            onAwake: _toggleAwake,
-            onOpenLoveHub: () => _openLoveHub(),
-            onOpenDashboard: () => _openLoveHub(dashboard: true),
-          ),
-          const SizedBox(height: 10),
-          SizedBox(height: 360, child: _agendaPanel(compact: true)),
+          _topBar(compact: true, stacked: true),
           const SizedBox(height: 10),
           SizedBox(
-            height: 420,
+            height: 440,
             child: _SpotifyPanel(service: _spotify, compact: true),
           ),
           const SizedBox(height: 10),
-          SizedBox(height: 440, child: _rightPanel(compact: true)),
+          SizedBox(
+            height: 400,
+            child: SonosPanel(service: _sonos, compact: true),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(height: 460, child: _hiveSlot(compact: true)),
         ],
       ),
     );
   }
 
-  /// Third panel: Sonos (live, one account per hub) with a small switch to the Hive
-  /// demo while Hive is not connected.
-  Widget _rightPanel({required bool compact}) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Expanded(
-          child: _showHive
-              ? HivePanel(service: _hive, compact: compact)
-              : SonosPanel(service: _sonos, compact: compact),
-        ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton(
-            key: const Key('kiosk-toggle-hive'),
-            onPressed: () => setState(() => _showHive = !_showHive),
-            style: TextButton.styleFrom(
-              foregroundColor: DashboardTheme.inkMuted,
-              visualDensity: VisualDensity.compact,
-            ),
-            child: Text(_showHive ? 'Show Sonos' : 'Show Hive'),
-          ),
-        ),
-      ],
+  Widget _topBar({required bool compact, required bool stacked}) {
+    return _TopBar(
+      now: _now,
+      weather: _weather,
+      hubName: widget.hubName,
+      night: _night,
+      awake: _awake,
+      wakeSupported: _wakeSupported,
+      compact: compact,
+      stacked: stacked,
+      onNight: _toggleNight,
+      onAwake: _toggleAwake,
+      onOpenLoveHub: () => _openLoveHub(),
+      onOpenDashboard: () => _openLoveHub(dashboard: true),
     );
   }
 
-  Widget _agendaPanel({required bool compact}) {
-    return StreamBuilder<List<KioskEvent>>(
-      stream: widget.events,
-      builder: (context, snap) {
-        final agenda = KioskAgenda.build(snap.data ?? const [], _now);
-        return _AgendaPanel(
-          agenda: agenda,
-          loading: snap.connectionState == ConnectionState.waiting,
-          error: snap.hasError,
-          now: _now,
-          compact: compact,
-        );
-      },
-    );
+  /// Hive slot: the shared live Hive panel.
+  Widget _hiveSlot({required bool compact}) {
+    return HivePanel(service: _hive, compact: compact);
   }
 }
 
@@ -542,71 +503,6 @@ class _GlassPanel extends StatelessWidget {
       padding: padding ?? const EdgeInsets.all(12),
       decoration: DashboardTheme.glassCard(tint: tint),
       child: child,
-    );
-  }
-}
-
-class _PanelHeader extends StatelessWidget {
-  const _PanelHeader({
-    required this.icon,
-    required this.label,
-    required this.tint,
-    this.trailing,
-  });
-
-  final IconData icon;
-  final String label;
-  final Color tint;
-  final Widget? trailing;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Icon(icon, color: tint, size: 18),
-        const SizedBox(width: 6),
-        Expanded(
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: tint,
-              fontSize: 13,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 1.4,
-            ),
-          ),
-        ),
-        if (trailing != null) trailing!,
-      ],
-    );
-  }
-}
-
-class _DemoBadge extends StatelessWidget {
-  const _DemoBadge({required this.tint});
-
-  final Color tint;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: DashboardTheme.fade(tint, 0.16),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: DashboardTheme.fade(tint, 0.5)),
-      ),
-      child: Text(
-        'PREVIEW / DEMO',
-        style: TextStyle(
-          color: tint,
-          fontSize: 9.5,
-          fontWeight: FontWeight.w800,
-          letterSpacing: 0.8,
-        ),
-      ),
     );
   }
 }
@@ -896,202 +792,6 @@ class _TopBar extends StatelessWidget {
   }
 }
 
-class _AgendaPanel extends StatelessWidget {
-  const _AgendaPanel({
-    required this.agenda,
-    required this.loading,
-    required this.error,
-    required this.now,
-    required this.compact,
-  });
-
-  final KioskAgenda agenda;
-  final bool loading;
-  final bool error;
-  final DateTime now;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) {
-    final children = <Widget>[];
-    if (error) {
-      children.add(const _EmptyLine('Could not load events.'));
-    } else if (loading) {
-      children.add(const _EmptyLine('Loading events…'));
-    } else if (agenda.today.isEmpty) {
-      children.add(const _EmptyLine('Nothing on today'));
-    } else {
-      for (final e in agenda.today) {
-        children.add(_EventRow(event: e, now: now, showDay: false));
-      }
-    }
-    if (!loading && !error) {
-      children.add(
-        const Padding(
-          padding: EdgeInsets.only(top: 8, bottom: 4),
-          child: Text(
-            'COMING UP',
-            style: TextStyle(
-              color: DashboardTheme.inkFaint,
-              fontSize: 11,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 1.4,
-            ),
-          ),
-        ),
-      );
-      if (agenda.upcoming.isEmpty) {
-        children.add(const _EmptyLine('Nothing in the next week'));
-      } else {
-        for (final e in agenda.upcoming.take(8)) {
-          children.add(_EventRow(event: e, now: now, showDay: true));
-        }
-      }
-    }
-    return _GlassPanel(
-      tint: DashboardTheme.schedule,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _PanelHeader(
-            icon: Icons.today_rounded,
-            label: 'TODAY & SHIFTS',
-            tint: DashboardTheme.schedule,
-            trailing: Text(
-              '${agenda.today.length}',
-              style: const TextStyle(
-                color: DashboardTheme.inkMuted,
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
-          const SizedBox(height: 6),
-          Expanded(
-            child: ListView(
-              key: const Key('kiosk-agenda'),
-              padding: EdgeInsets.zero,
-              children: children,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _EmptyLine extends StatelessWidget {
-  const _EmptyLine(this.text);
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Text(
-        text,
-        style: const TextStyle(color: DashboardTheme.inkFaint, fontSize: 14),
-      ),
-    );
-  }
-}
-
-class _EventRow extends StatelessWidget {
-  const _EventRow({
-    required this.event,
-    required this.now,
-    required this.showDay,
-  });
-
-  final KioskEvent event;
-  final DateTime now;
-  final bool showDay;
-
-  @override
-  Widget build(BuildContext context) {
-    final tint = event.isShift ? DashboardTheme.rota : DashboardTheme.schedule;
-    final time = event.allDay
-        ? 'All day'
-        : DateFormat('HH:mm').format(event.start);
-    final day = showDay ? DateFormat('EEE d').format(event.start) : null;
-    final muted = event.tentative;
-    return Opacity(
-      opacity: muted ? 0.7 : 1,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 6),
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        decoration: BoxDecoration(
-          color: DashboardTheme.fade(tint, 0.10),
-          borderRadius: BorderRadius.circular(DashboardTheme.radiusSm),
-          border: Border(left: BorderSide(color: tint, width: 3)),
-        ),
-        child: Row(
-          children: [
-            SizedBox(
-              width: showDay ? 50 : 44,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (day != null)
-                    Text(
-                      day,
-                      style: const TextStyle(
-                        color: DashboardTheme.inkMuted,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  Text(
-                    time,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                event.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  fontStyle: muted ? FontStyle.italic : FontStyle.normal,
-                ),
-              ),
-            ),
-            if (event.isShift)
-              const Padding(
-                padding: EdgeInsets.only(left: 4),
-                child: Icon(
-                  Icons.work_outline_rounded,
-                  size: 15,
-                  color: DashboardTheme.rota,
-                ),
-              ),
-            const SizedBox(width: 4),
-            Tooltip(
-              message: muted ? 'Tentative' : 'Confirmed',
-              child: Icon(
-                muted ? Icons.help_outline_rounded : Icons.check_circle_rounded,
-                key: Key(muted ? 'kiosk-tentative' : 'kiosk-confirmed'),
-                size: 16,
-                color: muted ? DashboardTheme.tasks : DashboardTheme.shopping,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 String _mmss(Duration d) {
   final m = d.inMinutes;
   final s = d.inSeconds % 60;
@@ -1127,18 +827,11 @@ class _SpotifyPanel extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _PanelHeader(
-                        icon: Icons.music_note_rounded,
-                        label: 'SPOTIFY HOUSE',
-                        tint: _spotifyGreen,
-                        trailing: service.isDemo
-                            ? const _DemoBadge(tint: _spotifyGreen)
-                            : null,
+                      _SpotifyAccountBar(
+                        service: service,
+                        state: s,
+                        demo: service.isDemo,
                       ),
-                      if (!service.isDemo) ...[
-                        const SizedBox(height: 6),
-                        _SpotifyAccountBar(service: service, state: s),
-                      ],
                       SizedBox(height: compact ? 6 : 10),
                       if (!service.isDemo && !s.connected)
                         _spotifyUnlinked(s)
@@ -1150,8 +843,6 @@ class _SpotifyPanel extends StatelessWidget {
                         _transport(s),
                         _volume(s),
                         _deviceRow(context, s),
-                        const SizedBox(height: 4),
-                        _presets(),
                       ],
                     ],
                   ),
@@ -1452,73 +1143,18 @@ class _SpotifyPanel extends StatelessWidget {
     );
     if (id != null) await service.transferTo(id);
   }
-
-  Widget _presets() {
-    return Wrap(
-      spacing: 6,
-      runSpacing: 6,
-      children: [
-        for (final p in SpotifyPreset.values)
-          _PresetChip(
-            key: Key('kiosk-preset-${p.name}'),
-            label: p.label,
-            tint: _spotifyGreen,
-            onTap: () => service.applyPreset(p),
-          ),
-      ],
-    );
-  }
 }
 
-class _PresetChip extends StatelessWidget {
-  const _PresetChip({
-    super.key,
-    required this.label,
-    required this.tint,
-    required this.onTap,
-  });
-
-  final String label;
-  final Color tint;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: Colors.white.withValues(alpha: 0.06),
-      borderRadius: BorderRadius.circular(999),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(999),
-        onTap: onTap,
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 36),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: DashboardTheme.fade(tint, 0.3),
-            ),
-          ),
-          child: Text(
-            label,
-            style: const TextStyle(
-              color: DashboardTheme.inkMuted,
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Link, change or unlink the hub's shared Spotify account.
 class _SpotifyAccountBar extends StatefulWidget {
-  const _SpotifyAccountBar({required this.service, required this.state});
+  const _SpotifyAccountBar({
+    required this.service,
+    required this.state,
+    this.demo = false,
+  });
 
   final SpotifyKioskService service;
   final SpotifyPlaybackState state;
+  final bool demo;
 
   @override
   State<_SpotifyAccountBar> createState() => _SpotifyAccountBarState();
@@ -1615,44 +1251,21 @@ class _SpotifyAccountBarState extends State<_SpotifyAccountBar>
   @override
   Widget build(BuildContext context) {
     final link = widget.state.link;
-    final linked = link?.accountLinked ?? false;
-    final name = link?.displayName;
-    return Wrap(
-      alignment: WrapAlignment.spaceBetween,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      spacing: 4,
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 12),
-          child: Text(
-            linked
-                ? 'Spotify: ${name == null || name.isEmpty ? 'linked' : name}'
-                : 'Spotify: not linked',
-            key: const Key('kiosk-spotify-account'),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: DashboardTheme.inkMuted,
-              fontSize: 12,
-            ),
-          ),
-        ),
-        TextButton(
-          key: const Key('kiosk-spotify-link'),
-          onPressed: _working ? null : _link,
-          style: TextButton.styleFrom(foregroundColor: _spotifyGreen),
-          child: Text(linked ? 'Change account' : 'Link Spotify for this hub'),
-        ),
-        if (linked)
-          TextButton(
-            key: const Key('kiosk-spotify-unlink'),
-            onPressed: _unlink,
-            style: TextButton.styleFrom(
-              foregroundColor: DashboardTheme.inkMuted,
-            ),
-            child: const Text('Unlink'),
-          ),
-      ],
+    final linked = !widget.demo && (link?.accountLinked ?? false);
+    return KioskAccountHeader(
+      service: 'Spotify',
+      icon: Icons.music_note_rounded,
+      tint: _spotifyGreen,
+      linked: linked,
+      accountName: link?.displayName,
+      canLink: !widget.demo,
+      busy: _working,
+      onLink: _link,
+      onUnlink: _unlink,
+      nameKey: const Key('kiosk-spotify-account'),
+      linkKey: const Key('kiosk-spotify-link'),
+      menuKey: const Key('kiosk-spotify-menu'),
+      unlinkKey: const Key('kiosk-spotify-unlink'),
     );
   }
 }

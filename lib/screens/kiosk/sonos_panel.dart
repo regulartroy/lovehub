@@ -89,46 +89,41 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Row(
-                  children: [
-                    const Icon(
-                      Icons.speaker_rounded,
-                      color: _sonosTint,
-                      size: 18,
-                    ),
-                    const SizedBox(width: 6),
-                    const Expanded(
-                      child: Text(
-                        'SONOS',
-                        style: TextStyle(
-                          color: _sonosTint,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1.4,
-                        ),
-                      ),
-                    ),
-                    if (!s.configured)
-                      Container(
-                        key: const Key('kiosk-sonos-not-configured'),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(color: Colors.white24),
-                        ),
-                        child: const Text(
-                          'NOT SET UP YET',
-                          style: TextStyle(
-                            color: Colors.white70,
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w800,
+                KioskAccountHeader(
+                  service: 'Sonos',
+                  icon: Icons.speaker_rounded,
+                  tint: _sonosTint,
+                  linked: s.link?.accountLinked ?? false,
+                  accountName: s.link?.displayName,
+                  canLink: s.configured,
+                  busy: _linking,
+                  onLink: _link,
+                  onUnlink: _unlink,
+                  nameKey: const Key('kiosk-sonos-account'),
+                  linkKey: const Key('kiosk-sonos-link'),
+                  menuKey: const Key('kiosk-sonos-menu'),
+                  unlinkKey: const Key('kiosk-sonos-unlink'),
+                  trailing: !s.configured
+                      ? Container(
+                          key: const Key('kiosk-sonos-not-configured'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
                           ),
-                        ),
-                      ),
-                  ],
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: Colors.white24),
+                          ),
+                          child: const Text(
+                            'NOT SET UP YET',
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        )
+                      : null,
                 ),
                 const SizedBox(height: 8),
                 Expanded(child: _body(s)),
@@ -156,53 +151,16 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
         ),
       );
     }
-    final link = s.link;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (link != null)
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 4,
-            children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(
-                  link.accountLinked
-                      ? 'Sonos: ${link.displayName == null || link.displayName!.isEmpty ? 'linked' : link.displayName}'
-                      : 'Sonos: not linked',
-                  key: const Key('kiosk-sonos-account'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: DashboardTheme.inkMuted,
-                    fontSize: 12,
-                  ),
-                ),
-              ),
-              TextButton(
-                key: const Key('kiosk-sonos-link'),
-                onPressed: _linking ? null : _link,
-                child: Text(
-                  link.accountLinked
-                      ? 'Change account'
-                      : 'Link Sonos for this hub',
-                ),
-              ),
-              if (link.accountLinked)
-                TextButton(
-                  key: const Key('kiosk-sonos-unlink'),
-                  onPressed: _unlink,
-                  child: const Text('Unlink'),
-                ),
-            ],
-          ),
         if (!s.connected)
           Expanded(
             child: Center(
               child: Text(
-                s.reason == 'reconnect' ? 'Sonos needs reconnecting.' : 'Link Sonos for this hub to control the speakers from here.',
+                s.reason == 'reconnect'
+                    ? 'Sonos needs reconnecting.'
+                    : 'Link Sonos for this hub to control the speakers from here.',
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white, fontSize: 14),
               ),

@@ -61,5 +61,4 @@ class DefaultFirebaseOptions {
     storageBucket: 'lovehub-26107.firebasestorage.app',
     measurementId: 'G-6DSDLLMXJC',
   );
-
 }

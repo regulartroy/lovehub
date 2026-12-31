@@ -405,9 +405,7 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
     bool autoPoll = true,
   }) : _call = call ?? _firebaseCall,
        _autoPoll = autoPoll {
-    if (autoPoll) {
-      _poll = Timer.periodic(const Duration(seconds: 6), (_) => refresh());
-    }
+    if (autoPoll) _schedulePoll(const Duration(seconds: 5));
     unawaited(refresh());
   }
 
@@ -853,6 +851,29 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
 
   /// Removes this hub's Spotify link.
   Future<void> unlink() => _control({'action': 'unlink'});
+
+  /// Polls about every 5 seconds while music is playing and every 15 seconds
+  /// when idle. While the error backoff is active its own retry does the
+  /// next refresh, so this timer waits instead of adding requests.
+  void _schedulePoll(Duration delay) {
+    _poll?.cancel();
+    if (!_autoPoll || _disposed) return;
+    _poll = Timer(delay, () {
+      if (_disposed) return;
+      if (_backoff.blocked) {
+        _schedulePoll(const Duration(seconds: 5));
+        return;
+      }
+      unawaited(
+        refresh().whenComplete(() {
+          final playing = _state.connected && _state.isPlaying;
+          _schedulePoll(
+            playing ? const Duration(seconds: 5) : const Duration(seconds: 15),
+          );
+        }),
+      );
+    });
+  }
 
   @override
   void dispose() {

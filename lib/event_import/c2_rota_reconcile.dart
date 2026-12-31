@@ -290,9 +290,7 @@ class C2RotaPlan {
       confirms.isNotEmpty || deletes.isNotEmpty || updates.isNotEmpty;
 
   bool get preconditionsReady =>
-      confirms.every(_ready) &&
-      deletes.every(_ready) &&
-      updates.every(_ready);
+      confirms.every(_ready) && deletes.every(_ready) && updates.every(_ready);
 
   /// True when an apply may build a commit. A no-op plan is ready.
   bool get canCommit =>
@@ -999,12 +997,7 @@ C2RotaPlan planC2RotaReconcile({
     final scoped = rowHits.single;
     matchedIds.add(scoped.event.docId);
     actions.add(
-      _decision(
-        day,
-        scoped.event,
-        today: today,
-        renamePlaceholder: false,
-      ),
+      _decision(day, scoped.event, today: today, renamePlaceholder: false),
     );
   }
 
@@ -1019,9 +1012,7 @@ C2RotaPlan planC2RotaReconcile({
   }
   final unmatchedByDate = <String, List<int>>{};
   for (final i in unmatchedFeedIndexes) {
-    unmatchedByDate
-        .putIfAbsent(inWindowDays[i].date.ymd, () => [])
-        .add(i);
+    unmatchedByDate.putIfAbsent(inWindowDays[i].date.ymd, () => []).add(i);
   }
   final rematchedFeed = <int>{};
   for (final entry in unmatchedByDate.entries) {
@@ -1033,12 +1024,7 @@ C2RotaPlan planC2RotaReconcile({
       rematchedFeed.add(feedIndexes.single);
       matchedIds.add(scoped.event.docId);
       actions.add(
-        _decision(
-          day,
-          scoped.event,
-          today: today,
-          renamePlaceholder: true,
-        ),
+        _decision(day, scoped.event, today: today, renamePlaceholder: true),
       );
       continue;
     }
@@ -1367,11 +1353,7 @@ C2RotaAction _withFieldUpdates(
     if (finishMinutes <= loadMinutes) {
       finishDate = day.date.addDays(1);
     }
-    final parsed = londonWallTimeToUtc(
-      finishDate,
-      finish.hour,
-      finish.minute,
-    );
+    final parsed = londonWallTimeToUtc(finishDate, finish.hour, finish.minute);
     if (parsed == null) return null;
     end = parsed;
   } else {
@@ -1417,9 +1399,7 @@ C2RotaPlan _finish({
   final blocks = <String>[
     if (extraBlock != null) extraBlock,
     if (staleReason != null) 'feed is stale ($staleReason)',
-    if (confirms > maxConfirms ||
-        deletes > maxDeletes ||
-        updates > maxUpdates)
+    if (confirms > maxConfirms || deletes > maxDeletes || updates > maxUpdates)
       'batch would confirm $confirms, delete $deletes, and update $updates, '
           'above the cap of $maxConfirms confirms / $maxDeletes deletes / '
           '$maxUpdates updates; nothing written',
@@ -1504,9 +1484,10 @@ String _renderAction(C2RotaAction action) {
   final id = action.docId ?? action.date ?? '-';
   final title = action.summary ?? action.show ?? '';
   final detail = switch (action.kind) {
-    C2RotaActionKind.confirm => action.hasFieldUpdates
-        ? 'tentative -> confirmed; ${action.reason}'
-        : 'tentative -> confirmed',
+    C2RotaActionKind.confirm =>
+      action.hasFieldUpdates
+          ? 'tentative -> confirmed; ${action.reason}'
+          : 'tentative -> confirmed',
     C2RotaActionKind.update => action.reason,
     C2RotaActionKind.keepTentative => 'left tentative (${action.reason})',
     _ => action.reason,
@@ -1882,9 +1863,7 @@ List<C2StoredEvent> parseC2EventFixture(Object? decoded) {
     final endRaw = map['end'];
     if (endRaw != null) {
       if (endRaw is! String) {
-        throw C2RotaFeedException(
-          'events[$i].end must be an ISO-8601 string.',
-        );
+        throw C2RotaFeedException('events[$i].end must be an ISO-8601 string.');
       }
       try {
         end = DateTime.parse(endRaw.trim()).toUtc();

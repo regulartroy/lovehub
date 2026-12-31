@@ -198,7 +198,6 @@ void main() {
     Future<void> pump(
       WidgetTester tester, {
       Size size = const Size(915, 412),
-      List<KioskEvent>? events,
     }) async {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1;
@@ -220,20 +219,6 @@ void main() {
               todayMin: 3,
               rainChance: 20,
             ),
-            events: Stream.value(
-              events ??
-                  [
-                    _event('a', 'Christmas lunch', DateTime(2026, 12, 25, 13)),
-                    _event(
-                      'b',
-                      'C2 — Moody Disco',
-                      DateTime(2026, 12, 25, 22),
-                      tentative: true,
-                      shift: true,
-                    ),
-                    _event('c', 'Walk', DateTime(2026, 12, 27, 10)),
-                  ],
-            ),
           ),
         ),
       );
@@ -248,13 +233,15 @@ void main() {
       expect(find.text('21:05'), findsOneWidget);
       expect(find.text('Friday 25 December'), findsOneWidget);
       expect(find.textContaining('Brighton 6°'), findsOneWidget);
-      expect(find.text('Christmas lunch'), findsOneWidget);
-      expect(find.text('C2 — Moody Disco'), findsOneWidget);
-      expect(find.byKey(const Key('kiosk-tentative')), findsOneWidget);
-      expect(find.text('Walk'), findsOneWidget);
-      expect(find.text('SPOTIFY HOUSE'), findsOneWidget);
+      expect(find.text('Christmas lunch'), findsNothing);
+      expect(find.text('C2 — Moody Disco'), findsNothing);
+      expect(find.text('Walk'), findsNothing);
+      expect(find.text('SPOTIFY HOUSE'), findsNothing);
+      expect(find.text('Spotify'), findsOneWidget);
+      expect(find.text('Sonos'), findsOneWidget);
+      expect(find.text('Kitchen radio'), findsNothing);
       expect(find.text('HIVE HEATING'), findsOneWidget);
-      expect(find.text('PREVIEW / DEMO'), findsNWidgets(2));
+      expect(find.text('PREVIEW / DEMO'), findsOneWidget);
       expect(find.text('Sunday Morning'), findsOneWidget);
     });
 
@@ -276,10 +263,6 @@ void main() {
       await tester.tap(find.byKey(const Key('kiosk-spotify-next')));
       await tester.pump();
       expect(find.text('Dreams'), findsOneWidget);
-
-      await tester.tap(find.byKey(const Key('kiosk-preset-party')));
-      await tester.pump();
-      expect(find.text('Playing on Whole house'), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('kiosk-spotify-devices')));
       await tester.pumpAndSettle();

@@ -167,9 +167,10 @@ List<String> _jsonLdBlocks(Document document, String html) {
 
   final blocks = <String>[];
   for (final script in document.querySelectorAll('script')) {
-    final type = (script.attributes['type'] ?? '')
-        .toLowerCase()
-        .replaceAll(' ', '');
+    final type = (script.attributes['type'] ?? '').toLowerCase().replaceAll(
+      ' ',
+      '',
+    );
     if (!type.contains('application/ld+json')) continue;
     final text = script.text.trim();
     if (text.isNotEmpty) blocks.add(text);
@@ -252,12 +253,14 @@ List<_Step> _stepsFromInstructions(dynamic node, {String? section}) {
   if (node == null) return const [];
   if (node is List) {
     return [
-      for (final item in node) ..._stepsFromInstructions(item, section: section),
+      for (final item in node)
+        ..._stepsFromInstructions(item, section: section),
     ];
   }
   if (node is String) {
     return [
-      for (final line in _stepsFromHtmlOrText(node)) _Step(line, section: section),
+      for (final line in _stepsFromHtmlOrText(node))
+        _Step(line, section: section),
     ];
   }
   if (node is! Map) return const [];
@@ -421,9 +424,9 @@ String _microdataTitle(Element root) {
 
 Iterable<Element> _props(Element root, String name) sync* {
   for (final element in root.querySelectorAll('[itemprop]')) {
-    final tokens = (element.attributes['itemprop'] ?? '')
-        .toLowerCase()
-        .split(RegExp(r'\s+'));
+    final tokens = (element.attributes['itemprop'] ?? '').toLowerCase().split(
+      RegExp(r'\s+'),
+    );
     if (!tokens.contains(name)) continue;
     if (_inNestedScope(element, root)) continue;
     yield element;
@@ -497,11 +500,15 @@ List<String> _dedupeConsecutive(Iterable<String> lines) {
   return kept;
 }
 
-String _cleanTitle(Object? raw) => _collapse(_plain(raw?.toString() ?? ''), 180);
+String _cleanTitle(Object? raw) =>
+    _collapse(_plain(raw?.toString() ?? ''), 180);
 
 String _cleanIngredient(String raw) {
   var text = _collapse(_plain(raw), 300);
-  text = text.replaceFirst(RegExp(r'^[\-\*\u2022\u00b7\u2013\u2014\u2219]+\s*'), '');
+  text = text.replaceFirst(
+    RegExp(r'^[\-\*\u2022\u00b7\u2013\u2014\u2219]+\s*'),
+    '',
+  );
   return text.trim();
 }
 
