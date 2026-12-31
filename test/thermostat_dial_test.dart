@@ -119,6 +119,52 @@ void main() {
     expect(sent, 23.0);
   });
 
+  testWidgets('landscape dial and controls are centred and remain tappable', (
+    tester,
+  ) async {
+    addTearDown(tester.view.reset);
+    for (final size in const [
+      Size(1280, 800),
+      Size(1366, 768),
+      Size(1920, 1080),
+      Size(800, 450),
+      Size(680, 300),
+    ]) {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      final hive = DemoHiveKioskService();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(fontFamily: 'Roboto', useMaterial3: true),
+          home: Scaffold(
+            body: HiveThermostatControls(service: hive, state: hive.state),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      final dial = tester.getRect(find.byKey(const Key('thermostat-dial')));
+      final minus = tester.getRect(find.byKey(const Key('kiosk-hive-minus')));
+      final plus = tester.getRect(find.byKey(const Key('kiosk-hive-plus')));
+      final inset =
+          ThermostatDialGeometry.insetFor(dial.width) -
+          ThermostatDialGeometry.strokeFor(dial.width) / 2;
+      final left = dial.left + inset;
+      final right = size.width - plus.right;
+      expect(left, closeTo(right, 1), reason: '$size');
+      expect(left, greaterThanOrEqualTo(12), reason: '$size');
+      expect(minus.left, greaterThan(dial.right - inset), reason: '$size');
+      expect(dial.top, greaterThanOrEqualTo(0), reason: '$size');
+      expect(dial.bottom, lessThanOrEqualTo(size.height), reason: '$size');
+      final before = hive.state.targetTemp;
+      await tester.tap(find.byKey(const Key('kiosk-hive-plus')));
+      await tester.pump();
+      expect(hive.state.targetTemp, before + 0.5);
+      await tester.pumpWidget(const SizedBox());
+      hive.dispose();
+    }
+  });
+
   testWidgets('renders fake thermostat screenshots', (tester) async {
     Future<void> shot(String name, Size size, {required bool panel}) async {
       tester.view.physicalSize = size;
@@ -168,6 +214,16 @@ void main() {
     await shot(
       'thermostat-takeover-landscape-1280x800',
       const Size(1280, 800),
+      panel: false,
+    );
+    await shot(
+      'thermostat-takeover-landscape-1366x768',
+      const Size(1366, 768),
+      panel: false,
+    );
+    await shot(
+      'thermostat-takeover-landscape-1920x1080',
+      const Size(1920, 1080),
       panel: false,
     );
     await shot(
