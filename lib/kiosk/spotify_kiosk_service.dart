@@ -672,6 +672,11 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
       );
       return;
     }
+    if (action == 'play' && _state.connected && !_state.isPlaying) {
+      _emit(_state.copyWith(isPlaying: true));
+    } else if (action == 'pause' && _state.connected && _state.isPlaying) {
+      _emit(_state.copyWith(isPlaying: false));
+    }
     try {
       await _call('kioskSpotifyControl', {'hubId': hubId, ...payload});
     } catch (error) {

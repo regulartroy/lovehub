@@ -114,7 +114,9 @@ class HiveZone {
       targetTemp: (raw['targetTemp'] as num?)?.toDouble() ?? 20,
       mode: HiveHeatingMode.fromWire(raw['mode']),
       heatingOn: raw['heatingOn'] == true,
-      boostEndsAt: boostEndsRaw is String ? DateTime.tryParse(boostEndsRaw) : null,
+      boostEndsAt: boostEndsRaw is String
+          ? DateTime.tryParse(boostEndsRaw)
+          : null,
       boostMinutesRemaining: (raw['boostMinutesRemaining'] as num?)?.toInt(),
       online: raw['online'] != false,
     );
@@ -388,23 +390,45 @@ class ProxyHiveKioskService implements HiveKioskService {
     required this.hubId,
     Future<dynamic> Function(String name, Map<String, dynamic> data)? call,
     bool autoPoll = true,
-    Duration pollInterval = const Duration(seconds: 45),
+    Duration pollInterval = const Duration(seconds: 10),
     Duration targetDebounce = const Duration(milliseconds: 550),
+    Duration postControlRefreshDelay = const Duration(seconds: 5),
   }) : _call = call ?? _firebaseCall,
        _autoPoll = autoPoll,
+       _pollInterval = pollInterval,
+       _postControlRefreshDelay = postControlRefreshDelay,
        _targetDebounce = targetDebounce {
     if (autoPoll) {
       unawaited(refresh());
-      _poll = Timer.periodic(pollInterval, (_) {
-        if (!_backoff.blocked) unawaited(refresh());
-      });
+      _schedulePoll();
     }
+  }
+
+  static final Map<String, ProxyHiveKioskService> _shared = {};
+
+  /// One live poller per hub per client, shared by the dashboard and kiosk.
+  static ProxyHiveKioskService sharedForHub(String hubId) {
+    final existing = _shared[hubId];
+    if (existing != null && !existing._disposed) {
+      existing._refs++;
+      return existing;
+    }
+    final svc = ProxyHiveKioskService(hubId: hubId);
+    svc._sharedHub = true;
+    svc._refs = 1;
+    _shared[hubId] = svc;
+    return svc;
   }
 
   final String hubId;
   final Future<dynamic> Function(String name, Map<String, dynamic> data) _call;
   final bool _autoPoll;
   final Duration _targetDebounce;
+  final Duration _pollInterval;
+  final Duration _postControlRefreshDelay;
+  bool _sharedHub = false;
+  int _refs = 1;
+  Timer? _postControlRefresh;
 
   final _controller = StreamController<HiveHomeState>.broadcast();
   final _errors = KioskControlErrors();
@@ -469,6 +493,54 @@ class ProxyHiveKioskService implements HiveKioskService {
       if (msg != null && msg.isNotEmpty) return msg;
     }
     return fallback;
+  }
+
+  void _schedulePoll() {
+    _poll?.cancel();
+    if (!_autoPoll || _disposed) return;
+    _poll = Timer(_pollInterval, () async {
+      if (!_backoff.blocked) await refresh();
+      _schedulePoll();
+    });
+  }
+
+  /// At most one forced refresh shortly after a LoveHub control action.
+  void _schedulePostControlRefresh() {
+    if (_disposed) return;
+    _postControlRefresh?.cancel();
+    _postControlRefresh = Timer(_postControlRefreshDelay, () {
+      _postControlRefresh = null;
+      if (_disposed || _backoff.blocked) return;
+      unawaited(refresh(force: true));
+    });
+  }
+
+  HiveHomeState _mapActiveZone(
+    HiveHomeState base,
+    HiveZone Function(HiveZone z) update,
+  ) {
+    final activeId = base.selectedZoneId;
+    final zones = [
+      for (final z in base.zones)
+        if (activeId == null || z.id == activeId) update(z) else z,
+    ];
+    final active = zones.isEmpty
+        ? null
+        : zones.firstWhere(
+            (z) => activeId == null || z.id == activeId,
+            orElse: () => zones.first,
+          );
+    if (active == null) return base;
+    return base.copyWith(
+      zones: zones,
+      currentTemp: active.currentTemp,
+      targetTemp: active.targetTemp,
+      mode: active.mode,
+      heatingOn: active.heatingOn,
+      boostEndsAt: active.boostEndsAt,
+      boostMinutesRemaining: active.boostMinutesRemaining,
+      clearBoostEnd: active.boostEndsAt == null,
+    );
   }
 
   @override
@@ -572,6 +644,18 @@ class ProxyHiveKioskService implements HiveKioskService {
     _targetTimer?.cancel();
     _pendingTarget = null;
     final zoneId = _state.selectedZoneId;
+    _emit(
+      _mapActiveZone(
+        _state.copyWith(
+          mode: mode,
+          clearBoostEnd: mode != HiveHeatingMode.boost,
+        ),
+        (z) => z.copyWith(
+          mode: mode,
+          clearBoostEnd: mode != HiveHeatingMode.boost,
+        ),
+      ),
+    );
     await _sendControl({
       'action': 'setMode',
       'mode': mode.name,
@@ -585,6 +669,24 @@ class ProxyHiveKioskService implements HiveKioskService {
     _targetTimer?.cancel();
     _pendingTarget = null;
     final zoneId = _state.selectedZoneId;
+    final boosted =
+        targetTemp ?? (_state.targetTemp < 22 ? 22.0 : _state.targetTemp);
+    _emit(
+      _mapActiveZone(
+        _state.copyWith(
+          mode: HiveHeatingMode.boost,
+          targetTemp: normalizeHiveTarget(boosted),
+          heatingOn: true,
+          boostMinutesRemaining: minutes,
+        ),
+        (z) => z.copyWith(
+          mode: HiveHeatingMode.boost,
+          targetTemp: normalizeHiveTarget(boosted),
+          heatingOn: true,
+          boostMinutesRemaining: minutes,
+        ),
+      ),
+    );
     await _sendControl({
       'action': 'boostHeating',
       'minutes': minutes,
@@ -596,6 +698,12 @@ class ProxyHiveKioskService implements HiveKioskService {
   @override
   Future<void> cancelBoost() async {
     if (_disposed || !_state.connected) return;
+    _emit(
+      _mapActiveZone(
+        _state.copyWith(mode: HiveHeatingMode.schedule, clearBoostEnd: true),
+        (z) => z.copyWith(mode: HiveHeatingMode.schedule, clearBoostEnd: true),
+      ),
+    );
     final zoneId = _state.selectedZoneId;
     await _sendControl({
       'action': 'cancelBoost',
@@ -606,6 +714,13 @@ class ProxyHiveKioskService implements HiveKioskService {
   @override
   Future<void> setHotWater({bool? on, bool? boost, int? minutes}) async {
     if (_disposed || !_state.connected) return;
+    _emit(
+      _state.copyWith(
+        hotWaterOn: boost == true ? true : (on ?? _state.hotWaterOn),
+        hotWaterBoost: boost ?? _state.hotWaterBoost,
+        hotWaterBoostMinutes: boost == true ? (minutes ?? 60) : null,
+      ),
+    );
     await _sendControl({
       'action': 'setHotWater',
       if (on != null) 'on': on,
@@ -656,6 +771,7 @@ class ProxyHiveKioskService implements HiveKioskService {
       final raw = await _call('kioskHiveControl', {'hubId': hubId, ...payload});
       if (_disposed) return;
       _backoff.succeed();
+      _schedulePostControlRefresh();
       if (raw is Map && raw['state'] is Map) {
         final next = HiveHomeState.parse(
           raw['state'],
@@ -738,8 +854,14 @@ class ProxyHiveKioskService implements HiveKioskService {
 
   @override
   void dispose() {
+    if (_sharedHub) {
+      _refs--;
+      if (_refs > 0) return;
+      _shared.remove(hubId);
+    }
     _disposed = true;
     _poll?.cancel();
+    _postControlRefresh?.cancel();
     _targetTimer?.cancel();
     _backoff.dispose();
     _errors.dispose();
@@ -847,12 +969,11 @@ class DemoHiveKioskService implements HiveKioskService {
           ),
         );
       case HiveHeatingMode.off:
-        _emit(
-          _state.copyWith(mode: mode, targetTemp: 5, clearBoostEnd: true),
-        );
+        _emit(_state.copyWith(mode: mode, targetTemp: 5, clearBoostEnd: true));
       case HiveHeatingMode.schedule:
       case HiveHeatingMode.manual:
-        final target = _state.mode == HiveHeatingMode.off && _state.targetTemp <= 5
+        final target =
+            _state.mode == HiveHeatingMode.off && _state.targetTemp <= 5
             ? 20.5
             : _state.targetTemp;
         _emit(
@@ -863,7 +984,8 @@ class DemoHiveKioskService implements HiveKioskService {
 
   @override
   Future<void> boostHeating(int minutes, {double? targetTemp}) async {
-    final boosted = targetTemp ?? (_state.targetTemp < 22 ? 22.0 : _state.targetTemp);
+    final boosted =
+        targetTemp ?? (_state.targetTemp < 22 ? 22.0 : _state.targetTemp);
     _emit(
       _state.copyWith(
         mode: HiveHeatingMode.boost,

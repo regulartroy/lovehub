@@ -261,7 +261,7 @@ class _KioskScreenState extends State<KioskScreen> {
 
   /// Live per-hub Hive unless a test supplies its own service.
   late final HiveKioskService _hive =
-      widget.hive ?? ProxyHiveKioskService(hubId: widget.hubId);
+      widget.hive ?? ProxyHiveKioskService.sharedForHub(widget.hubId);
   late final SonosKioskService _sonos =
       widget.sonos ?? SonosKioskService(hubId: widget.hubId);
   late final DateTime Function() _clock = widget.clock ?? DateTime.now;

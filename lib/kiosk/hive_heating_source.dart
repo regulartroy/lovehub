@@ -6,7 +6,7 @@ import 'hive_kiosk_service.dart';
 /// Adapts the live per-hub Hive service to the dashboard's heating hook.
 class HiveHeatingSource implements DashboardHeatingSource {
   HiveHeatingSource({required String hubId, HiveKioskService? service})
-    : _service = service ?? ProxyHiveKioskService(hubId: hubId),
+    : _service = service ?? ProxyHiveKioskService.sharedForHub(hubId),
       _ownsService = service == null {
     _sub = _service.changes.listen((_) {
       if (!_controller.isClosed) _controller.add(snapshot);

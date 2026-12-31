@@ -305,6 +305,38 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
 
   const db = () => firestore();
   const store = hubTokens(db, 'spotify');
+  // Shared per-hub playback cache so several screens polling kioskSpotifyState
+  // do not multiply Spotify calls. One Spotify read (player + devices) per hub
+  // per SPOTIFY_STATE_CACHE_TTL_MS at most, and concurrent misses share one read.
+  const SPOTIFY_STATE_CACHE_TTL_MS = 4_000;
+  const spotifyStateCache = new Map(); // hubId -> { at, linkedAt, value }
+  const spotifyStateInflight = new Map(); // hubId -> { generation, promise }
+  const spotifyStateGeneration = new Map();
+
+  function invalidateSpotifyState(hubId) {
+    spotifyStateCache.delete(hubId);
+    spotifyStateGeneration.set(hubId, (spotifyStateGeneration.get(hubId) || 0) + 1);
+  }
+
+  async function cachedSpotifyState(hubId, load) {
+    const hit = spotifyStateCache.get(hubId);
+    if (hit && Date.now() - hit.at < SPOTIFY_STATE_CACHE_TTL_MS) return hit.value;
+    const generation = spotifyStateGeneration.get(hubId) || 0;
+    const pending = spotifyStateInflight.get(hubId);
+    if (pending && pending.generation === generation) return pending.promise;
+    const entry = { generation, promise: null };
+    entry.promise = (async () => {
+      const value = await load();
+      if ((spotifyStateGeneration.get(hubId) || 0) === generation && value && value.cacheable !== false) {
+        spotifyStateCache.set(hubId, { at: Date.now(), value });
+      }
+      return value;
+    })().finally(() => {
+      if (spotifyStateInflight.get(hubId) === entry) spotifyStateInflight.delete(hubId);
+    });
+    spotifyStateInflight.set(hubId, entry);
+    return entry.promise;
+  }
 
   function basicAuth(cfg) {
     return Buffer.from(`${cfg.spotifyClientId}:${cfg.spotifyClientSecret}`).toString('base64');
@@ -396,6 +428,61 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
     return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title></head>` +
       `<body style="font-family:system-ui,sans-serif;background:#111;color:#eee;display:flex;min-height:90vh;align-items:center;justify-content:center;text-align:center">` +
       `<div style="max-width:420px;padding:24px"><h2 style="color:#1ED760">${esc(title)}</h2><p>${esc(message)}</p></div></body></html>`;
+  }
+
+  async function loadSpotifyState(account, cfg, summary) {
+    const [player, devices] = await Promise.all([
+      spotifyFetch(account, cfg, 'GET', '/me/player'),
+      spotifyFetch(account, cfg, 'GET', '/me/player/devices'),
+    ]);
+    if (player.status === 403 || devices.status === 403) {
+      return {
+        ...normalizeSpotifyState(null, null),
+        connected: false,
+        link: summary,
+        reason: 'not_allowlisted',
+        message: NOT_ALLOWLISTED,
+      };
+    }
+    if (player.status === 401 || devices.status === 401) {
+      return {
+        ...normalizeSpotifyState(null, null),
+        connected: false,
+        link: summary,
+        reason: 'reconnect',
+        message: 'Spotify needs reconnecting.',
+      };
+    }
+    for (const res of [player, devices]) {
+      if (res.status !== 200 && res.status !== 204) {
+        logProviderFailure('Spotify', 'state', res.status);
+        throw new KioskProxyError('unavailable', 'Spotify is temporarily unavailable.', {
+          status: 'transient',
+          providerStatus: res.status,
+        });
+      }
+    }
+    let playerJson;
+    let devicesJson;
+    try {
+      playerJson = player.status === 200 ? await player.json() : null;
+      devicesJson = devices.status === 200 ? await devices.json() : null;
+      if ((player.status === 200 && (!playerJson || typeof playerJson !== 'object')) ||
+          (devices.status === 200 && (!devicesJson || typeof devicesJson !== 'object'))) {
+        throw new Error('Invalid Spotify response');
+      }
+    } catch (_) {
+      throw new KioskProxyError('unavailable', 'Spotify returned an incomplete response.', { status: 'transient' });
+    }
+    const state = normalizeSpotifyState(playerJson, devicesJson);
+    if (playerJson && playerJson.is_playing && !playerJson.item) {
+      // Ads or unavailable items: keep the last known track on the client.
+      state.preservePlayback = true;
+    }
+    if (!state.track && !state.message) {
+      state.message = playerJson ? null : 'Nothing playing';
+    }
+    return { ...state, link: summary, cacheable: true };
   }
 
   return {
@@ -498,6 +585,7 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
       ));
     }),
 
+
     // Playback state plus the hub account summary for the panel.
     kioskSpotifyState: onCall({ region }, async (request) => {
       await requireMember(request, 'use Spotify');
@@ -510,58 +598,9 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
         if (!summary.account || !summary.account.linked) {
           return { ...normalizeSpotifyState(null, null), connected: false, link: summary, reason: 'not_linked' };
         }
-        const [player, devices] = await Promise.all([
-          spotifyFetch(account, cfg, 'GET', '/me/player'),
-          spotifyFetch(account, cfg, 'GET', '/me/player/devices'),
-        ]);
-        if (player.status === 403 || devices.status === 403) {
-          return {
-            ...normalizeSpotifyState(null, null),
-            connected: false,
-            link: summary,
-            reason: 'not_allowlisted',
-            message: NOT_ALLOWLISTED,
-          };
-        }
-        if (player.status === 401 || devices.status === 401) {
-          return {
-            ...normalizeSpotifyState(null, null),
-            connected: false,
-            link: summary,
-            reason: 'reconnect',
-            message: 'Spotify needs reconnecting.',
-          };
-        }
-        for (const res of [player, devices]) {
-          if (res.status !== 200 && res.status !== 204) {
-            logProviderFailure('Spotify', 'state', res.status);
-            throw new KioskProxyError('unavailable', 'Spotify is temporarily unavailable.', {
-              status: 'transient',
-              providerStatus: res.status,
-            });
-          }
-        }
-        let playerJson;
-        let devicesJson;
-        try {
-          playerJson = player.status === 200 ? await player.json() : null;
-          devicesJson = devices.status === 200 ? await devices.json() : null;
-          if ((player.status === 200 && (!playerJson || typeof playerJson !== 'object')) ||
-              (devices.status === 200 && (!devicesJson || typeof devicesJson !== 'object'))) {
-            throw new Error('Invalid Spotify response');
-          }
-        } catch (_) {
-          throw new KioskProxyError('unavailable', 'Spotify returned an incomplete response.', { status: 'transient' });
-        }
-        const state = normalizeSpotifyState(playerJson, devicesJson);
-        if (playerJson && playerJson.is_playing && !playerJson.item) {
-          // Ads or unavailable items: keep the last known track on the client.
-          state.preservePlayback = true;
-        }
-        if (!state.track && !state.message) {
-          state.message = playerJson ? null : 'Nothing playing';
-        }
-        return { ...state, link: summary };
+        const loaded = await cachedSpotifyState(hubId, () => loadSpotifyState(account, cfg, summary));
+        const { cacheable, ...payload } = loaded;
+        return payload;
       } catch (error) {
         throw wrap(error);
       }
@@ -594,6 +633,7 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
         if (data.action === 'unlink') {
           const { hubId } = await requireMember(request, 'unlink Spotify');
           await store.remove(hubId);
+          invalidateSpotifyState(hubId);
           return { ok: true };
         }
         if (!spotifyConfigured(cfg)) throw notConfigured('Spotify');
@@ -641,6 +681,7 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
             providerStatus: res.status,
           });
         }
+        invalidateSpotifyState(account.hubId);
         return { ok: true };
       } catch (error) {
         throw wrap(error);
