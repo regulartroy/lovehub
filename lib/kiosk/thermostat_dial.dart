@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 import '../widgets/dashboard/dashboard_theme.dart';
 import 'hive_kiosk_service.dart';
@@ -250,7 +251,7 @@ class _ThermostatDialState extends State<ThermostatDial>
           'Set to ',
           style: TextStyle(
             color: DashboardTheme.inkMuted,
-            fontSize: small,
+            fontSize: small * 1.5,
             fontWeight: FontWeight.w600,
           ),
         ),
@@ -263,7 +264,7 @@ class _ThermostatDialState extends State<ThermostatDial>
                 : (widget.heating
                       ? const Color(0xFFFFB74D)
                       : const Color(0xFF90CAF9)),
-            fontSize: small * 1.25,
+            fontSize: small * 1.25 * 1.5,
             fontWeight: FontWeight.w800,
           ),
         ),
@@ -723,30 +724,25 @@ class HiveThermostatControls extends StatelessWidget {
           preview: preview,
         );
         if (wide) {
-          // Keep the dial and its controls together as one centred group.
-          final gap = box.maxWidth < 800 ? 12.0 : 32.0;
-          final controlsWidth = math.min(
-            420.0,
-            math.max(220.0, box.maxWidth * 0.36),
-          );
-          final available = math.max(0.0, box.maxWidth - gap - controlsWidth);
-          final side = math.min(box.maxHeight, available);
-          return Center(
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.center,
+          final margin = (box.maxWidth * 0.035).clamp(12.0, 64.0);
+          // Grow controls gradually on larger displays to balance the dial.
+          final scale = box.maxWidth >= 1500 && box.maxHeight >= 850
+              ? 1.25
+              : 1.0;
+          return Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: margin,
+              vertical: box.maxHeight >= 500 ? 12 : 0,
+            ),
+            child: CustomMultiChildLayout(
+              delegate: _WideThermostatLayout(
+                gap: (box.maxWidth * 0.035).clamp(16.0, 56.0),
+              ),
               children: [
-                SizedBox(width: side, height: side, child: dial),
-                SizedBox(width: gap),
-                SizedBox(
-                  width: controlsWidth,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxHeight: box.maxHeight),
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: SizedBox(width: controlsWidth, child: controls),
-                    ),
-                  ),
+                LayoutId(id: _StackedSlot.dial, child: dial),
+                LayoutId(
+                  id: _StackedSlot.controls,
+                  child: _FixedScale(scale: scale, child: controls),
                 ),
               ],
             ),
@@ -840,6 +836,155 @@ class _ThermostatPreviewHostState extends State<_ThermostatPreviewHost> {
   Widget build(BuildContext context) => widget.builder(context, _preview);
 }
 
+/// Side-by-side dial and controls, visually centred as one group.
+class _WideThermostatLayout extends MultiChildLayoutDelegate {
+  _WideThermostatLayout({required this.gap});
+
+  /// Space between the visible ring and the controls.
+  final double gap;
+
+  @override
+  void performLayout(Size size) {
+    final controls = layoutChild(
+      _StackedSlot.controls,
+      BoxConstraints(maxWidth: size.width * 0.48, maxHeight: size.height),
+    );
+
+    double visibleInset(double side) => side <= 0
+        ? 0
+        : math.min(
+            side / 2,
+            ThermostatDialGeometry.insetFor(side) -
+                ThermostatDialGeometry.strokeFor(side) / 2,
+          );
+
+    // The ring's visible width grows linearly with the dial size.
+    final fraction = 1 - 2 * (visibleInset(1000) - visibleInset(100)) / 900;
+    final constant = 1000 * fraction - (1000 - 2 * visibleInset(1000));
+    final room = size.width - controls.width - gap;
+    final widthLimited = math.max(0.0, (room + constant) / fraction);
+    final side = math.min(size.height, widthLimited);
+    final dial = layoutChild(
+      _StackedSlot.dial,
+      BoxConstraints.tight(Size.square(math.max(0.0, side))),
+    );
+
+    final inset = visibleInset(dial.width);
+    final visibleDial = math.max(0.0, dial.width - 2 * inset);
+    final total = visibleDial + gap + controls.width;
+    final start = math.max(0.0, (size.width - total) / 2);
+    positionChild(
+      _StackedSlot.dial,
+      Offset(start - inset, (size.height - dial.height) / 2),
+    );
+    positionChild(
+      _StackedSlot.controls,
+      Offset(start + visibleDial + gap, (size.height - controls.height) / 2),
+    );
+  }
+
+  @override
+  bool shouldRelayout(covariant _WideThermostatLayout oldDelegate) =>
+      oldDelegate.gap != gap;
+}
+
+/// Scales controls up on large screens and down when space is limited.
+class _FixedScale extends SingleChildRenderObjectWidget {
+  const _FixedScale({required this.scale, required super.child});
+
+  final double scale;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderFixedScale(scale);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderFixedScale renderObject,
+  ) {
+    renderObject.scale = scale;
+  }
+}
+
+class _RenderFixedScale extends RenderProxyBox {
+  _RenderFixedScale(this._scale);
+
+  double _scale;
+  double _applied = 1;
+
+  set scale(double value) {
+    if (_scale == value) return;
+    _scale = value;
+    markNeedsLayout();
+  }
+
+  Matrix4 get _transform => Matrix4.diagonal3Values(_applied, _applied, 1);
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    if (child == null) {
+      size = constraints.smallest;
+      return;
+    }
+    final natural = child.getMaxIntrinsicWidth(double.infinity);
+    var maxWidth = natural.isFinite ? natural : constraints.maxWidth / _scale;
+    if (constraints.hasBoundedWidth) {
+      maxWidth = math.min(maxWidth, constraints.maxWidth / _scale);
+    }
+    // If the screen is narrow, allow the natural layout and scale it down as
+    // long as the chips still fit on a sensible number of rows.
+    if (constraints.hasBoundedWidth &&
+        natural > constraints.maxWidth / _scale) {
+      maxWidth = math.min(
+        natural,
+        math.max(constraints.maxWidth / _scale, 400.0),
+      );
+    }
+    child.layout(
+      BoxConstraints.tightFor(width: maxWidth),
+      parentUsesSize: true,
+    );
+    final cs = child.size;
+    var applied = _scale;
+    if (constraints.hasBoundedWidth && cs.width > 0) {
+      applied = math.min(applied, constraints.maxWidth / cs.width);
+    }
+    if (constraints.hasBoundedHeight && cs.height > 0) {
+      applied = math.min(applied, constraints.maxHeight / cs.height);
+    }
+    _applied = applied;
+    size = constraints.constrain(cs * applied);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (child == null) return;
+    layer = context.pushTransform(
+      needsCompositing,
+      offset,
+      _transform,
+      super.paint,
+      oldLayer: layer is TransformLayer ? layer as TransformLayer : null,
+    );
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      result.addWithPaintTransform(
+        transform: _transform,
+        position: position,
+        hitTest: (BoxHitTestResult result, Offset position) =>
+            super.hitTestChildren(result, position: position),
+      );
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    transform.multiply(_transform);
+  }
+}
+
 enum _StackedSlot { dial, controls }
 
 /// Lays out the dial directly above its controls and centres the whole group.
@@ -891,6 +1036,9 @@ class _ControlsColumn extends StatelessWidget {
   final bool compact;
   final bool dialBeside;
 
+  // Tighter spacing gives the enlarged target label more room on phones.
+  double get _stepGap => dialBeside ? 16 : (compact ? 6 : 8);
+
   Widget _steps(double target, double button) => Row(
     mainAxisSize: MainAxisSize.min,
     mainAxisAlignment: MainAxisAlignment.center,
@@ -902,7 +1050,7 @@ class _ControlsColumn extends StatelessWidget {
         size: button,
         onTap: () => service.adjustTarget(-0.5),
       ),
-      SizedBox(width: compact ? 10 : 16),
+      SizedBox(width: _stepGap),
       Row(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.baseline,
@@ -912,7 +1060,7 @@ class _ControlsColumn extends StatelessWidget {
             'Set to ',
             style: TextStyle(
               color: DashboardTheme.inkMuted,
-              fontSize: compact ? 17 : 23,
+              fontSize: compact ? 25.5 : 34.5,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -923,13 +1071,13 @@ class _ControlsColumn extends StatelessWidget {
               color: hiveIsHeating(state)
                   ? const Color(0xFFFFB74D)
                   : const Color(0xFF90CAF9),
-              fontSize: compact ? 17 : 23,
+              fontSize: compact ? 25.5 : 34.5,
               fontWeight: FontWeight.w800,
             ),
           ),
         ],
       ),
-      SizedBox(width: compact ? 10 : 16),
+      SizedBox(width: _stepGap),
       ThermostatStepButton(
         key: const Key('kiosk-hive-plus'),
         icon: Icons.add_rounded,
@@ -942,7 +1090,7 @@ class _ControlsColumn extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final button = compact ? 48.0 : 64.0;
+    final button = compact ? 68.0 : 90.0;
     final boosting = state.mode == HiveHeatingMode.boost;
     final modes = Wrap(
       alignment: WrapAlignment.center,
@@ -995,12 +1143,15 @@ class _ControlsColumn extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        FittedBox(
-          fit: BoxFit.scaleDown,
-          child: ValueListenableBuilder<double?>(
-            valueListenable: preview,
-            builder: (context, value, _) =>
-                _steps(value ?? state.targetTemp, button),
+        Padding(
+          padding: EdgeInsets.symmetric(horizontal: dialBeside ? 0 : 4),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: ValueListenableBuilder<double?>(
+              valueListenable: preview,
+              builder: (context, value, _) =>
+                  _steps(value ?? state.targetTemp, button),
+            ),
           ),
         ),
         SizedBox(height: compact ? 10 : 18),
