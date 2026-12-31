@@ -597,7 +597,7 @@ function createHiveFunctions({
 
     await tokenRef(hubId).set(record);
     await pendingRef(hubId).delete().catch(() => {});
-    stateCache.delete(hubId);
+    invalidateStateCache(hubId);
     return record;
   }
 
@@ -680,17 +680,44 @@ function createHiveFunctions({
     return { res, tokens: active };
   }
 
-  async function fetchRawState(hubId, tokens, { forceRefresh = false } = {}) {
-    const cached = stateCache.get(hubId);
-    if (
-      !forceRefresh &&
-      cached &&
-      cached.linkId === tokens.linkId &&
-      Date.now() - cached.fetchedAt < STATE_CACHE_TTL_MS
-    ) {
-      return cached.raw;
-    }
+  // hubId -> Promise of an in-flight Hive read, so concurrent clients share it.
+  const inflightReads = new Map();
+  // hubId -> { until, failures } after Hive answers 429 / throttles.
+  const hiveBackoff = new Map();
+  // Bumped when a hub's cache is invalidated so a read that started earlier
+  // cannot write stale data back into the cache.
+  const cacheGeneration = new Map();
 
+  function invalidateStateCache(hubId) {
+    stateCache.delete(hubId);
+    cacheGeneration.set(hubId, (cacheGeneration.get(hubId) || 0) + 1);
+  }
+
+  function backoffError(hubId) {
+    const b = hiveBackoff.get(hubId);
+    if (!b || Date.now() >= b.until) return null;
+    const retryAfter = Math.max(1, Math.ceil((b.until - Date.now()) / 1000));
+    return new KioskProxyError(
+      'resource-exhausted',
+      `Hive is receiving too many requests. Try again in ${retryAfter}s.`,
+      { status: 'rate_limited', retryAfter },
+    );
+  }
+
+  function noteHiveThrottle(hubId, res) {
+    const prev = hiveBackoff.get(hubId);
+    const failures = (prev && Date.now() < prev.until + 10 * 60_000 ? prev.failures : 0) + 1;
+    let seconds = Math.min(15 * 60, 30 * 2 ** Math.min(failures - 1, 6));
+    const header = res && res.headers && typeof res.headers.get === 'function'
+      ? Number(res.headers.get('retry-after'))
+      : NaN;
+    if (Number.isFinite(header) && header > 0) seconds = Math.max(seconds, Math.ceil(header));
+    hiveBackoff.set(hubId, { until: Date.now() + seconds * 1000, failures });
+    console.warn(JSON.stringify({ message: 'Hive rate limited', hubId, seconds, failures }));
+  }
+
+  async function readHiveState(hubId, tokens) {
+    const generation = cacheGeneration.get(hubId) || 0;
     const { res } = await beekeeperFetch(
       hubId,
       tokens,
@@ -702,6 +729,10 @@ function createHiveFunctions({
         status: 'auth_expired',
       });
     }
+    if (res.status === 429) {
+      noteHiveThrottle(hubId, res);
+      throw backoffError(hubId);
+    }
     if (!res.ok) {
       console.error('Hive nodes/all failed', JSON.stringify({ status: res.status }));
       throw new KioskProxyError('unavailable', 'Could not reach Hive right now.', {
@@ -710,8 +741,48 @@ function createHiveFunctions({
       });
     }
     const raw = await res.json();
-    stateCache.set(hubId, { fetchedAt: Date.now(), linkId: tokens.linkId, raw });
+    if ((cacheGeneration.get(hubId) || 0) === generation) {
+      stateCache.set(hubId, { fetchedAt: Date.now(), linkId: tokens.linkId, raw });
+    }
+    hiveBackoff.delete(hubId);
     return raw;
+  }
+
+  async function fetchRawState(hubId, tokens, { forceRefresh = false } = {}) {
+    const cached = stateCache.get(hubId);
+    const fresh =
+      cached &&
+      cached.linkId === tokens.linkId &&
+      Date.now() - cached.fetchedAt < STATE_CACHE_TTL_MS;
+    if (!forceRefresh && fresh) return cached.raw;
+
+    const limited = backoffError(hubId);
+    if (limited) {
+      // Serve the last good reading while Hive is throttling us.
+      if (cached && cached.linkId === tokens.linkId) return cached.raw;
+      throw limited;
+    }
+
+    const pending = inflightReads.get(hubId);
+    const generation = cacheGeneration.get(hubId) || 0;
+    if (pending && pending.generation === generation) {
+      return pending.promise;
+    }
+    if (pending) {
+      // Let an older read finish first so it cannot land after ours.
+      try {
+        await pending.promise;
+      } catch (_) {
+        // Ignore; we are about to read again.
+      }
+    }
+
+    const entry = { startedAt: Date.now(), generation, promise: null };
+    entry.promise = readHiveState(hubId, tokens).finally(() => {
+      if (inflightReads.get(hubId) === entry) inflightReads.delete(hubId);
+    });
+    inflightReads.set(hubId, entry);
+    return entry.promise;
   }
 
   const callOpts = { region, cors: true, enforceAppCheck: false };
@@ -929,7 +1000,7 @@ function createHiveFunctions({
         const { hubId } = await requireMember(request, 'unlink Hive');
         await tokenRef(hubId).delete().catch(() => {});
         await pendingRef(hubId).delete().catch(() => {});
-        stateCache.delete(hubId);
+        invalidateStateCache(hubId);
         return { ok: true, link: linkSummary(hubId, null) };
       } catch (error) {
         throw wrap(error);
@@ -1064,6 +1135,10 @@ function createHiveFunctions({
             status: 'auth_expired',
           });
         }
+        if (res.status === 429) {
+          noteHiveThrottle(hubId, res);
+          throw backoffError(hubId);
+        }
         if (!res.ok) {
           console.error('Hive setState failed', JSON.stringify({ action: control.action, status: res.status }));
           throw new KioskProxyError('unavailable', 'Hive did not accept that change.', {
@@ -1072,7 +1147,7 @@ function createHiveFunctions({
           });
         }
 
-        stateCache.delete(hubId);
+        invalidateStateCache(hubId);
         // Best-effort fresh state so the UI updates immediately.
         try {
           const fresh = await fetchRawState(hubId, tokens, { forceRefresh: true });

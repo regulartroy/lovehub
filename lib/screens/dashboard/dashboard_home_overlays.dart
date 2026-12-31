@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 
@@ -6,6 +7,7 @@ import '../../kiosk/dashboard_takeover.dart';
 import '../../kiosk/kiosk_media_state.dart';
 import '../../kiosk/hive_kiosk_service.dart';
 import '../../kiosk/hive_panel.dart';
+import '../../kiosk/thermostat_dial.dart';
 import '../../kiosk/spotify_kiosk_service.dart';
 import '../../widgets/dashboard/dashboard_theme.dart';
 import '../kiosk/kiosk_media_controls.dart';
@@ -523,35 +525,55 @@ class HeatingTakeoverOverlay extends StatelessWidget {
     if (hive != null) {
       return Material(
         key: const Key('dashboard-heating-overlay'),
-        color: Colors.black.withValues(alpha: 0.92),
-        child: SafeArea(
-          child: Stack(
-            children: [
-              Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(
-                    maxWidth: 520,
-                    maxHeight: 640,
+        color: Colors.transparent,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+          child: ColoredBox(
+            color: Colors.black.withValues(alpha: 0.74),
+            child: SafeArea(
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 52, 20, 20),
+                      child: StreamBuilder<HiveHomeState>(
+                        stream: hive.changes,
+                        initialData: hive.state,
+                        builder: (context, snap) {
+                          final s = snap.data ?? hive.state;
+                          if (!s.connected && !hive.isDemo) {
+                            return Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 460,
+                                ),
+                                child: HivePanel(service: hive),
+                              ),
+                            );
+                          }
+                          return HiveThermostatControls(
+                            service: hive,
+                            state: s,
+                          );
+                        },
+                      ),
+                    ),
                   ),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 56, 16, 16),
-                    child: HivePanel(service: hive),
+                  Positioned(
+                    top: 8,
+                    right: 8,
+                    child: IconButton(
+                      key: const Key('dashboard-heating-minimise'),
+                      tooltip: 'Minimise',
+                      iconSize: 30,
+                      color: Colors.white70,
+                      icon: const Icon(Icons.keyboard_arrow_down_rounded),
+                      onPressed: onMinimise,
+                    ),
                   ),
-                ),
+                ],
               ),
-              Positioned(
-                top: 8,
-                right: 8,
-                child: IconButton(
-                  key: const Key('dashboard-heating-minimise'),
-                  tooltip: 'Minimise',
-                  iconSize: 30,
-                  color: Colors.white70,
-                  icon: const Icon(Icons.keyboard_arrow_down_rounded),
-                  onPressed: onMinimise,
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       );

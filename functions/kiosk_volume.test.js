@@ -107,7 +107,14 @@ test('Spotify state reports device volume support', async (t) => {
     device: { id: 'nest', name: 'Nest', volume_percent: null, supports_volume: false },
     item: { name: 'Dreams' },
   });
-  assert.equal((await f.state()).supportsVolume, false);
+  // The shared 4s per-hub cache still holds the first reading.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 5_000;
+  try {
+    assert.equal((await f.state()).supportsVolume, false);
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 test('Spotify control distinguishes unsupported volume and missing speakers', async (t) => {
@@ -133,6 +140,11 @@ test('Spotify 204 is empty playback; server and network failures are errors', as
   assert.equal(empty.track, null);
 
   f.player = () => json(503, {});
+  const realNow = Date.now;
+  Date.now = () => realNow() + 5_000;
+  t.after(() => {
+    Date.now = realNow;
+  });
   await assert.rejects(f.state(), (e) => e.code === 'unavailable' && e.details.status === 'transient');
   await assert.rejects(f.devicesState().then(() => {
     f.devices = () => json(500, {});

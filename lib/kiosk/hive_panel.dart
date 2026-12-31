@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../widgets/dashboard/dashboard_theme.dart';
 import '../screens/kiosk/kiosk_media_controls.dart';
 import 'hive_kiosk_service.dart';
+import 'thermostat_dial.dart';
 
 const Color kHiveAccent = Color(0xFFFFB74D);
 
@@ -100,60 +101,51 @@ class _HivePanelState extends State<HivePanel> {
           padding: EdgeInsets.all(compact ? 10 : 14),
           child: !s.connected && !widget.service.isDemo
               ? _disconnectedBody(s)
-              : LayoutBuilder(
-                  builder: (context, box) => FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.topCenter,
-                    child: SizedBox(
-                      width: box.maxWidth,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          _header(s),
-                          if (s.zones.length > 1) ...[
-                            const SizedBox(height: 6),
-                            _zonePicker(s),
-                          ],
-                          SizedBox(height: compact ? 4 : 8),
-                          _temps(s),
-                          SizedBox(height: compact ? 6 : 10),
-                          _boostAndModes(s),
-                          if (s.hasHotWater) ...[
-                            SizedBox(height: compact ? 6 : 10),
-                            _hotWater(s),
-                          ],
-                          if (_inlineError != null) ...[
-                            const SizedBox(height: 6),
-                            Text(
-                              _inlineError!,
-                              key: const Key('kiosk-hive-error'),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Color(0xFFFF8A80),
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                          if (s.devices.isNotEmpty) ...[
-                            const SizedBox(height: 8),
-                            const Text(
-                              'HOME',
-                              style: TextStyle(
-                                color: DashboardTheme.inkFaint,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: 1.4,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            _devices(s),
-                          ],
-                        ],
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _header(s),
+                    if (s.zones.length > 1) ...[
+                      const SizedBox(height: 6),
+                      _zonePicker(s),
+                    ],
+                    SizedBox(height: compact ? 4 : 8),
+                    Expanded(
+                      child: HiveThermostatControls(
+                        service: widget.service,
+                        state: s,
+                        compact: compact,
                       ),
                     ),
-                  ),
+                    if (_inlineError != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        _inlineError!,
+                        key: const Key('kiosk-hive-error'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFFFF8A80),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                    if (s.devices.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      const Text(
+                        'HOME',
+                        style: TextStyle(
+                          color: DashboardTheme.inkFaint,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 1.4,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      _devices(s),
+                    ],
+                  ],
                 ),
         );
       },
@@ -276,195 +268,6 @@ class _HivePanelState extends State<HivePanel> {
             selected: z.id == s.selectedZoneId,
             onTap: () => widget.service.selectZone(z.id),
           ),
-      ],
-    );
-  }
-
-  Widget _temps(HiveHomeState s) {
-    final compact = widget.compact;
-    String status;
-    if (!s.online) {
-      status = 'Offline';
-    } else if (s.mode == HiveHeatingMode.boost) {
-      final mins = s.boostMinutesRemaining;
-      status = mins != null ? 'Boost · ${mins}m left' : 'Boosting';
-    } else if (s.mode == HiveHeatingMode.off) {
-      status = 'Heating off';
-    } else {
-      status = s.heatingOn ? 'Heating' : 'At target';
-    }
-    return Row(
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'INSIDE',
-                style: TextStyle(
-                  color: DashboardTheme.inkFaint,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.2,
-                ),
-              ),
-              Text(
-                '${s.currentTemp.toStringAsFixed(1)}°',
-                key: const Key('kiosk-hive-current'),
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: compact ? 28 : 36,
-                  fontWeight: FontWeight.w300,
-                  height: 1.05,
-                ),
-              ),
-              Text(
-                status,
-                style: TextStyle(
-                  color: !s.online
-                      ? const Color(0xFFFF8A80)
-                      : (s.heatingOn || s.mode == HiveHeatingMode.boost
-                            ? kHiveAccent
-                            : DashboardTheme.inkMuted),
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ),
-        ),
-        _HiveRoundButton(
-          key: const Key('kiosk-hive-minus'),
-          icon: Icons.remove_rounded,
-          tooltip: 'Lower target by 0.5°',
-          onTap: () => widget.service.adjustTarget(-0.5),
-        ),
-        SizedBox(
-          width: compact ? 70 : 84,
-          child: Column(
-            children: [
-              const Text(
-                'TARGET',
-                style: TextStyle(
-                  color: DashboardTheme.inkFaint,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.2,
-                ),
-              ),
-              Text(
-                '${s.targetTemp.toStringAsFixed(1)}°',
-                key: const Key('kiosk-hive-target'),
-                style: TextStyle(
-                  color: kHiveAccent,
-                  fontSize: compact ? 26 : 32,
-                  fontWeight: FontWeight.w700,
-                  height: 1.05,
-                ),
-              ),
-            ],
-          ),
-        ),
-        _HiveRoundButton(
-          key: const Key('kiosk-hive-plus'),
-          icon: Icons.add_rounded,
-          tooltip: 'Raise target by 0.5°',
-          onTap: () => widget.service.adjustTarget(0.5),
-        ),
-      ],
-    );
-  }
-
-  Widget _boostAndModes(HiveHomeState s) {
-    final isBoosting = s.mode == HiveHeatingMode.boost;
-    return Wrap(
-      spacing: 6,
-      runSpacing: 6,
-      children: [
-        for (final m in HiveHeatingMode.values)
-          _HiveChip(
-            key: Key('kiosk-hive-mode-${m.name}'),
-            label: m.label,
-            tint: kHiveAccent,
-            selected: s.mode == m,
-            onTap: () => widget.service.setMode(m),
-          ),
-        if (!widget.service.isDemo && !isBoosting)
-          _HiveChip(
-            key: const Key('kiosk-hive-boost-30'),
-            label: 'Boost 30m',
-            tint: kHiveAccent,
-            selected: false,
-            onTap: () => widget.service.boostHeating(30),
-          ),
-        if (!widget.service.isDemo && isBoosting)
-          _HiveChip(
-            key: const Key('kiosk-hive-cancel-boost'),
-            label: 'Cancel boost',
-            tint: const Color(0xFFFF8A80),
-            selected: true,
-            onTap: () => widget.service.cancelBoost(),
-          ),
-      ],
-    );
-  }
-
-  Widget _hotWater(HiveHomeState s) {
-    final hwMins = s.hotWaterBoostMinutes;
-    final label = s.hotWaterBoost
-        ? (hwMins != null
-              ? 'Hot water boost · ${hwMins}m'
-              : 'Hot water boost on')
-        : (s.hotWaterOn ? 'Hot water on' : 'Hot water off');
-    return Row(
-      children: [
-        Expanded(
-          child: Material(
-            color: Colors.white.withValues(alpha: 0.06),
-            borderRadius: BorderRadius.circular(12),
-            child: InkWell(
-              key: const Key('kiosk-hive-hotwater'),
-              borderRadius: BorderRadius.circular(12),
-              onTap: () => widget.service.setHotWater(on: !s.hotWaterOn),
-              child: Container(
-                constraints: const BoxConstraints(minHeight: 44),
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.water_drop_rounded,
-                      size: 18,
-                      color: s.hotWaterOn
-                          ? DashboardTheme.weather
-                          : DashboardTheme.inkFaint,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(width: 6),
-        _HiveChip(
-          key: const Key('kiosk-hive-hw-boost'),
-          label: s.hotWaterBoost ? 'Stop boost' : 'Boost',
-          tint: DashboardTheme.weather,
-          selected: s.hotWaterBoost,
-          onTap: () => widget.service.setHotWater(boost: !s.hotWaterBoost),
-        ),
       ],
     );
   }
@@ -773,39 +576,6 @@ class _HiveGlassCard extends StatelessWidget {
       padding: padding,
       decoration: DashboardTheme.glassCard(tint: kHiveAccent),
       child: child,
-    );
-  }
-}
-
-class _HiveRoundButton extends StatelessWidget {
-  const _HiveRoundButton({
-    super.key,
-    required this.icon,
-    required this.tooltip,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Tooltip(
-      message: tooltip,
-      child: Material(
-        color: Colors.white.withValues(alpha: 0.08),
-        shape: const CircleBorder(),
-        child: InkWell(
-          customBorder: const CircleBorder(),
-          onTap: onTap,
-          child: SizedBox(
-            width: 44,
-            height: 44,
-            child: Icon(icon, color: Colors.white, size: 22),
-          ),
-        ),
-      ),
     );
   }
 }
