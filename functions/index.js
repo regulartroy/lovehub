@@ -184,3 +184,9 @@ Object.assign(
   exports,
   require('./kiosk_sonos').createSonosFunctions({ assertHubMember, firestore }),
 );
+
+// LoveHub home-kiosk Hive proxy (one Hive account per hub via AWS Cognito SRP).
+Object.assign(
+  exports,
+  require('./kiosk_hive').createHiveFunctions({ assertHubMember, firestore }),
+);

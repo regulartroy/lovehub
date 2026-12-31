@@ -647,24 +647,6 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
       }
     }),
 
-    kioskHiveState: onCall({ region }, async (request) => {
-      await requireMember(request, 'read Hive');
-      try {
-        return await hiveAdapter.readState();
-      } catch (error) {
-        throw wrap(error);
-      }
-    }),
-
-    kioskHiveControl: onCall({ region }, async (request) => {
-      await requireMember(request, 'control Hive');
-      try {
-        parseHiveControl(request.data);
-        return await hiveAdapter.applyControl();
-      } catch (error) {
-        throw wrap(error);
-      }
-    }),
   };
 }
 
