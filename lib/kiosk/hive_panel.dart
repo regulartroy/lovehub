@@ -4,6 +4,7 @@ import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 
 import '../widgets/dashboard/dashboard_theme.dart';
+import '../screens/kiosk/kiosk_media_controls.dart';
 import 'hive_kiosk_service.dart';
 
 const Color kHiveAccent = Color(0xFFFFB74D);
@@ -13,11 +14,7 @@ const Color kHiveAccent = Color(0xFFFFB74D);
 /// Works in the kiosk layout or any other screen (e.g. dashboard pop-up)
 /// when supplied with a [HiveKioskService] (such as [ProxyHiveKioskService]).
 class HivePanel extends StatefulWidget {
-  const HivePanel({
-    super.key,
-    required this.service,
-    this.compact = false,
-  });
+  const HivePanel({super.key, required this.service, this.compact = false});
 
   final HiveKioskService service;
   final bool compact;
@@ -30,7 +27,6 @@ class _HivePanelState extends State<HivePanel> {
   StreamSubscription<String>? _errorSub;
   Timer? _errorClear;
   String? _inlineError;
-  bool _unlinking = false;
 
   @override
   void initState() {
@@ -83,15 +79,12 @@ class _HivePanelState extends State<HivePanel> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    setState(() => _unlinking = true);
     try {
       await widget.service.unlink();
     } catch (_) {
       if (mounted) {
         setState(() => _inlineError = 'Could not unlink Hive. Try again.');
       }
-    } finally {
-      if (mounted) setState(() => _unlinking = false);
     }
   }
 
@@ -169,87 +162,32 @@ class _HivePanelState extends State<HivePanel> {
 
   Widget _header(HiveHomeState s) {
     final email = s.link?.email;
-    return Row(
-      children: [
-        const Icon(Icons.thermostat_rounded, size: 16, color: kHiveAccent),
-        const SizedBox(width: 6),
-        const Expanded(
-          child: Text(
-            'HIVE HEATING',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: kHiveAccent,
-              fontSize: 12,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 1.3,
-            ),
-          ),
-        ),
-        if (widget.service.isDemo)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            decoration: BoxDecoration(
-              color: DashboardTheme.fade(kHiveAccent, 0.16),
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: DashboardTheme.fade(kHiveAccent, 0.45)),
-            ),
-            child: const Text(
-              'PREVIEW / DEMO',
-              style: TextStyle(
-                color: kHiveAccent,
-                fontSize: 10,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 0.8,
+    final linked = s.connected || (s.link?.linked ?? false);
+    return KioskAccountHeader(
+      service: 'Hive',
+      icon: Icons.thermostat_rounded,
+      tint: kHiveAccent,
+      linked: linked && !widget.service.isDemo,
+      accountName: email,
+      canLink: false,
+      onLink: _openLinkDialog,
+      onUnlink: () => _confirmUnlink(email),
+      nameKey: const Key('kiosk-hive-email'),
+      menuKey: const Key('kiosk-hive-menu'),
+      unlinkKey: const Key('kiosk-hive-unlink'),
+      trailing: widget.service.isDemo || !linked
+          ? null
+          : IconButton(
+              key: const Key('kiosk-hive-refresh'),
+              tooltip: 'Refresh Hive',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(
+                Icons.refresh_rounded,
+                size: 18,
+                color: DashboardTheme.inkMuted,
               ),
+              onPressed: () => widget.service.refresh(force: true),
             ),
-          )
-        else
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (email != null && email.isNotEmpty)
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 130),
-                  child: Text(
-                    email,
-                    key: const Key('kiosk-hive-email'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: DashboardTheme.inkMuted,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              IconButton(
-                key: const Key('kiosk-hive-refresh'),
-                tooltip: 'Refresh Hive',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                icon: const Icon(
-                  Icons.refresh_rounded,
-                  size: 16,
-                  color: DashboardTheme.inkMuted,
-                ),
-                onPressed: () => widget.service.refresh(force: true),
-              ),
-              TextButton(
-                key: const Key('kiosk-hive-unlink'),
-                onPressed: _unlinking ? null : () => _confirmUnlink(email),
-                style: TextButton.styleFrom(
-                  foregroundColor: DashboardTheme.inkMuted,
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  minimumSize: const Size(0, 28),
-                ),
-                child: const Text('Unlink', style: TextStyle(fontSize: 11)),
-              ),
-            ],
-          ),
-      ],
     );
   }
 
@@ -259,20 +197,16 @@ class _HivePanelState extends State<HivePanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Row(
-          children: [
-            Icon(Icons.thermostat_rounded, size: 16, color: kHiveAccent),
-            SizedBox(width: 6),
-            Text(
-              'HIVE HEATING',
-              style: TextStyle(
-                color: kHiveAccent,
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 1.3,
-              ),
-            ),
-          ],
+        KioskAccountHeader(
+          service: 'Hive',
+          icon: Icons.thermostat_rounded,
+          tint: kHiveAccent,
+          linked: false,
+          accountName: null,
+          canLink: !checking,
+          onLink: _openLinkDialog,
+          onUnlink: () {},
+          linkKey: const Key('kiosk-hive-link-header'),
         ),
         const Spacer(),
         Icon(
@@ -546,7 +480,9 @@ class _HivePanelState extends State<HivePanel> {
           child: InkWell(
             key: Key('kiosk-hive-device-${d.id}'),
             borderRadius: BorderRadius.circular(12),
-            onTap: d.readOnly ? null : () => widget.service.setDevice(d.id, !d.isOn),
+            onTap: d.readOnly
+                ? null
+                : () => widget.service.setDevice(d.id, !d.isOn),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8),
               child: Row(
@@ -809,7 +745,9 @@ class _HiveLinkDialogState extends State<HiveLinkDialog> {
         ),
         FilledButton(
           key: const Key('kiosk-hive-dialog-submit'),
-          onPressed: _busy ? null : (smsStep ? _submitCode : _submitCredentials),
+          onPressed: _busy
+              ? null
+              : (smsStep ? _submitCode : _submitCredentials),
           child: _busy
               ? const SizedBox(
                   width: 16,

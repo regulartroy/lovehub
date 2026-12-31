@@ -74,30 +74,32 @@ void main() {
             todayMin: 3,
             rainChance: 20,
           ),
-          events: const Stream.empty(),
         ),
       ),
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
 
-    expect(find.text('Spotify: not linked'), findsOneWidget);
-    expect(find.text('Link Spotify for this hub'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('kiosk-toggle-hive')));
-    await tester.pump();
-    expect(find.text('Sonos: Burroni House'), findsOneWidget);
+    expect(find.byKey(const Key('kiosk-spotify-link')), findsOneWidget);
+    expect(find.widgetWithText(TextButton, 'Link Spotify'), findsOneWidget);
+    expect(find.text('Burroni House'), findsWidgets);
     expect(find.byKey(const Key('kiosk-spotify-account-picker')), findsNothing);
     expect(find.byKey(const Key('kiosk-sonos-account-picker')), findsNothing);
 
     spotifyLinked = true;
     await spotify.refresh();
     await tester.pump();
-    expect(find.text('Spotify: Burroni House'), findsOneWidget);
-    expect(find.text('Change account'), findsNWidgets(2));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Burroni House'), findsWidgets);
+        await tester.tap(find.byKey(const Key('kiosk-spotify-menu')));
+    await tester.pumpAndSettle();
+    expect(find.text('Change account'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
 
-    final unlink = find.byKey(const Key('kiosk-spotify-unlink'));
-    await tester.ensureVisible(unlink);
-    await tester.tap(unlink);
+    await tester.tap(find.byKey(const Key('kiosk-spotify-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('kiosk-spotify-unlink')));
     await tester.pumpAndSettle();
     await tester.tap(
       find.descendant(
@@ -110,11 +112,11 @@ void main() {
     expect(calls, [
       {'name': 'kioskSpotifyControl', 'hubId': 'hub', 'action': 'unlink'},
     ]);
-    expect(find.text('Link Spotify for this hub'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, 'Link Spotify'), findsOneWidget);
 
-    final sonosUnlink = find.byKey(const Key('kiosk-sonos-unlink'));
-    await tester.ensureVisible(sonosUnlink);
-    await tester.tap(sonosUnlink);
+    await tester.tap(find.byKey(const Key('kiosk-sonos-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('kiosk-sonos-unlink')));
     await tester.pumpAndSettle();
     await tester.tap(
       find.descendant(
@@ -126,7 +128,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
-    expect(find.text('Link Sonos for this hub'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, 'Link Sonos'), findsOneWidget);
     expect(calls.last, {
       'name': 'kioskSonosControl',
       'hubId': 'hub',

@@ -43,6 +43,12 @@ import '../models/quote_model.dart';
 import '../repositories/quote_repository.dart';
 import 'dashboard/dashboard_weather_icons.dart';
 import '../services/hub_collection.dart';
+import '../kiosk/dashboard_takeover.dart';
+import '../kiosk/hive_heating_source.dart';
+import '../kiosk/kiosk_route.dart';
+import '../kiosk/spotify_hub_session.dart';
+import '../kiosk/spotify_kiosk_service.dart';
+import 'dashboard/dashboard_home_overlays.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({
@@ -50,6 +56,9 @@ class DashboardScreen extends StatefulWidget {
     required this.visibleHubs,
     this.speechRecognizer,
     this.initialSlide = 0,
+    this.spotify,
+    this.heating,
+    this.clock,
   });
 
   final List<MapEntry<String, dynamic>> visibleHubs;
@@ -60,6 +69,13 @@ class DashboardScreen extends StatefulWidget {
 
   /// Override for tests. Production uses the browser speech recognizer.
   final DashboardSpeechRecognizer? speechRecognizer;
+
+  /// Overrides for tests. Defaults to the hub's shared live Spotify service.
+  final SpotifyKioskService? spotify;
+
+  /// Heating source for the temperature takeover. Null until Hive is wired.
+  final DashboardHeatingSource? heating;
+  final DateTime Function()? clock;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -154,6 +170,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     super.initState();
     _currentPageIndex = widget.initialSlide < 0 ? 0 : widget.initialSlide;
     WebResumeController.instance.dashboardOpened(_currentPageIndex);
+    _initHomeControls();
     _speech = widget.speechRecognizer ?? createDashboardSpeechRecognizer();
     _confettiController = ConfettiController(
       duration: const Duration(seconds: 4),
@@ -192,8 +209,60 @@ class _DashboardScreenState extends State<DashboardScreen> {
     });
   }
 
+  DashboardHomeController? _home;
+  String? _spotifyHubId;
+  bool _spotifyShared = false;
+  DashboardHeatingSource? _heatingSource;
+  bool _heatingOwned = false;
+
+  void _initHomeControls() {
+    SpotifyKioskService? spotify = widget.spotify;
+    if (spotify == null && widget.visibleHubs.isNotEmpty) {
+      _spotifyHubId = widget.visibleHubs.first.key;
+      try {
+        spotify = SpotifyHubSessions.acquire(_spotifyHubId!);
+        _spotifyShared = true;
+      } catch (_) {
+        spotify = null;
+      }
+    }
+    DashboardHeatingSource? heating = widget.heating;
+    if (heating == null && widget.visibleHubs.isNotEmpty) {
+      try {
+        heating = HiveHeatingSource(hubId: widget.visibleHubs.first.key);
+        _heatingOwned = true;
+      } catch (_) {
+        heating = null;
+      }
+    }
+    _heatingSource = heating;
+    if (spotify == null && heating == null) return;
+    if (spotify == null) return;
+    _home = DashboardHomeController(
+      spotify: spotify,
+      heating: heating,
+      clock: widget.clock,
+    )..addListener(_onHomeChanged);
+  }
+
+  void _onHomeChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _openHomeControls() async {
+    await Navigator.of(
+      context,
+    ).pushNamed(kKioskRouteName, arguments: kKioskFromApp);
+  }
+
   @override
   void dispose() {
+    _home?.removeListener(_onHomeChanged);
+    _home?.dispose();
+    if (_spotifyShared && _spotifyHubId != null && _home != null) {
+      SpotifyHubSessions.release(_spotifyHubId!, _home!.spotify);
+    }
+    if (_heatingOwned) _heatingSource?.dispose();
     _streams.dispose();
     WebResumeController.instance.dashboardClosed();
     for (final sub in _subs) {
@@ -1973,6 +2042,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ],
                   ),
                 ),
+                if (_home != null &&
+                    _home!.heatingState != null &&
+                    (_home!.heatingPhase == TakeoverPhase.mini ||
+                        _home!.heatingPhase == TakeoverPhase.fullAuto ||
+                        _home!.heatingPhase == TakeoverPhase.fullManual)) ...[
+                  const SizedBox(width: 8),
+                  HeatingChip(
+                    state: _home!.heatingState!,
+                    onTap: _home!.openHeating,
+                  ),
+                ],
                 const SizedBox(width: 12),
                 GestureDetector(
                   onTap: () {
@@ -2542,6 +2622,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           _buildHeader(metrics),
           _buildVoiceLayer(metrics),
           _buildControlsOverlay(),
+          ..._buildHomeControlLayers(metrics),
           if (_slides.length > 1)
             Positioned(
               left: 0,
@@ -2585,5 +2666,113 @@ class _DashboardScreenState extends State<DashboardScreen> {
         child: body,
       ),
     );
+  }
+}
+
+extension _DashboardHomeLayers on _DashboardScreenState {
+  List<Widget> _buildHomeControlLayers(DashboardMetrics metrics) {
+    final home = _home;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final duration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 420);
+    final layers = <Widget>[
+      Positioned(
+        left: 12,
+        bottom: 12,
+        child: SafeArea(
+          child: Material(
+            color: DashboardTheme.fade(Colors.white, 0.08),
+            shape: const CircleBorder(side: BorderSide(color: Colors.white12)),
+            child: IconButton(
+              key: const Key('dashboard-home-controls'),
+              tooltip: 'Home controls',
+              icon: const Icon(Icons.home_rounded, color: Colors.white70),
+              onPressed: _openHomeControls,
+            ),
+          ),
+        ),
+      ),
+    ];
+    if (home == null) return layers;
+
+    final spotifyPhase = home.spotifyPhase;
+    final showMini =
+        spotifyPhase == TakeoverPhase.mini ||
+        spotifyPhase == TakeoverPhase.fullAuto ||
+        spotifyPhase == TakeoverPhase.fullManual;
+    if (showMini && spotifyPhase == TakeoverPhase.mini) {
+      layers.add(
+        Positioned(
+          left: 72,
+          right: 16,
+          bottom: 12,
+          child: SafeArea(
+            child: SpotifyMiniBar(
+              service: home.spotify,
+              state: home.spotifyState,
+              onOpen: home.openSpotify,
+            ),
+          ),
+        ),
+      );
+    }
+
+    final spotifyFull =
+        spotifyPhase == TakeoverPhase.fullAuto ||
+        spotifyPhase == TakeoverPhase.fullManual;
+    layers.add(
+      Positioned.fill(
+        child: IgnorePointer(
+          ignoring: !spotifyFull,
+          child: AnimatedSwitcher(
+            duration: duration,
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            transitionBuilder: (child, animation) {
+              final slide = Tween<Offset>(
+                begin: const Offset(0, 0.08),
+                end: Offset.zero,
+              ).animate(animation);
+              return FadeTransition(
+                opacity: animation,
+                child: SlideTransition(position: slide, child: child),
+              );
+            },
+            child: spotifyFull
+                ? SpotifyTakeoverOverlay(
+                    key: const ValueKey('spotify-full'),
+                    service: home.spotify,
+                    state: home.spotifyState,
+                    onMinimise: home.minimiseSpotify,
+                  )
+                : const SizedBox.shrink(key: ValueKey('spotify-none')),
+          ),
+        ),
+      ),
+    );
+
+    final heating = home.heatingState;
+    final heatingPhase = home.heatingPhase;
+    final heatingFull =
+        heatingPhase == TakeoverPhase.fullAuto ||
+        heatingPhase == TakeoverPhase.fullManual;
+    if (heating != null && heatingFull) {
+      layers.add(
+        Positioned.fill(
+          child: HeatingTakeoverOverlay(
+            state: heating,
+            onMinimise: home.minimiseHeating,
+            onAdjust: home.heating == null
+                ? null
+                : (d) => unawaited(home.heating!.adjustTarget(d)),
+            hiveService: home.heating is HiveHeatingSource
+                ? (home.heating! as HiveHeatingSource).service
+                : null,
+          ),
+        ),
+      );
+    }
+    return layers;
   }
 }

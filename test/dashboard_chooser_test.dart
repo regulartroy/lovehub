@@ -14,7 +14,6 @@ Widget kiosk() => KioskScreen(
   initialNightMode: false,
   spotify: DemoSpotifyKioskService(autoTick: false),
   hive: DemoHiveKioskService(),
-  events: Stream.value(const []),
 );
 
 Future<void> settle(WidgetTester tester) async {
