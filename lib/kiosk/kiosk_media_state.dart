@@ -44,7 +44,7 @@ String kioskControlErrorMessage(Object error, String provider) {
   if (error is FirebaseFunctionsException) {
     final status = kioskErrorStatus(error);
     if (status == 'not_allowlisted') {
-      return 'Ask Tom to add your Spotify email to LoveHub.';
+      return "Spotify hasn't allowed this account yet. Ask Tom to add its email to the LoveHub Spotify app.";
     }
     if (status == 'not_linked') return '$provider is not linked yet.';
     if (error.code == 'internal' || error.code == 'unknown') {

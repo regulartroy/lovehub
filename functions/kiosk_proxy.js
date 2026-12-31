@@ -5,21 +5,16 @@
 // Security model
 // - Callable endpoints require a Firebase Auth ID token (checked by the
 //   callable protocol).
-// - Spotify is linked per LoveHub user: every signed-in user can link their
-//   OWN Spotify account. Tokens live server-side only, in
-//   `kioskPrivate/spotify/users/{uid}` (deny-all `kioskPrivate/{document=**}`).
-// - A hub chooses which member's linked account its kiosk controls via the
-//   non-secret pointer `sharedHubs/{hubId}.kioskSpotifyUid`. With no pointer,
-//   the kiosk uses the signed-in user's own account. Playback calls are
-//   allowed for the account owner, or for members of a hub whose pointer
-//   names that account.
-// - Legacy hub tokens in `kioskPrivate/{hubId}.spotify` are still read as a
-//   fallback (none exist in production).
+// - Spotify is linked once per hub: any hub member can link, replace or
+//   unlink the hub's shared account. Tokens live server-side only, in
+//   `kioskPrivate/spotify/hubs/{hubId}` (deny-all `kioskPrivate/{document=**}`).
+// - All hub members control the same account.
 // - App credentials (Spotify client id/secret) are read from runtime
 //   environment variables, never from client code or git. They are optional:
 //   until they exist the Spotify/Hive endpoints answer 503 not_configured.
 
 const crypto = require('node:crypto');
+const { hubTokens, oauthNonce, isHubState } = require('./kiosk_hub_tokens');
 const {
   VOLUME_DISALLOWED_MESSAGE,
   providerError,
@@ -272,12 +267,10 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
   const region = 'europe-west2';
   const config = () => readKioskConfig(env);
   const cooldowns = createCooldowns(KioskProxyError, 'Spotify');
-  const accountKey = (account) => account.kind === 'legacy'
-    ? 'legacy:' + account.hubId
-    : 'user:' + account.uid;
+  const accountKey = (account) => 'hub:' + account.hubId;
 
   const NOT_ALLOWLISTED =
-    'Spotify has not allowed this account yet. Ask Tom to add your Spotify email to LoveHub.';
+    "Spotify hasn't allowed this account yet. Ask Tom to add its email to the LoveHub Spotify app.";
 
   function notConfigured(what) {
     return new HttpsError('unavailable', `${what} is not configured yet.`, {
@@ -302,18 +295,6 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
     return { uid, hubId };
   }
 
-  /** Optional hubId: verified membership when present. */
-  async function optionalHub(request, uid, action) {
-    const hubId = request.data && request.data.hubId;
-    if (hubId === undefined || hubId === null || hubId === '') return null;
-    try {
-      await assertHubMember(uid, hubId, firestore(), action);
-    } catch (error) {
-      throw new HttpsError(error.code || 'permission-denied', error.message);
-    }
-    return hubId;
-  }
-
   function wrap(error) {
     if (error instanceof HttpsError) return error;
     if (error instanceof KioskProxyError) {
@@ -323,84 +304,18 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
   }
 
   const db = () => firestore();
-  const userTokenRef = (uid) => db().doc(`kioskPrivate/spotify/users/${uid}`);
-  const hubRef = (hubId) => db().collection('sharedHubs').doc(hubId);
-
-  async function readUserTokens(uid) {
-    const snap = await userTokenRef(uid).get();
-    if (!snap.exists) return null;
-    const data = snap.data() || {};
-    return data.refreshToken ? data : null;
-  }
-
-  async function hubInfo(hubId) {
-    const snap = await hubRef(hubId).get();
-    const data = snap.exists ? snap.data() || {} : {};
-    const profiles = data.memberProfiles && typeof data.memberProfiles === 'object' ? data.memberProfiles : {};
-    const members = Array.isArray(data.members) ? data.members.filter((m) => typeof m === 'string') : Object.keys(profiles);
-    const pointer = typeof data.kioskSpotifyUid === 'string' && data.kioskSpotifyUid ? data.kioskSpotifyUid : null;
-    return { members, profiles, pointer };
-  }
-
-  function memberName(info, uid) {
-    const p = info && info.profiles && info.profiles[uid];
-    return (p && typeof p.displayName === 'string' && p.displayName) || null;
-  }
-
-  /**
-   * Which Spotify account a playback request controls.
-   * Returns { kind: 'user', uid } | { kind: 'legacy', hubId } | null.
-   */
-  async function resolveAccount(callerUid, hubId) {
-    if (hubId) {
-      const info = await hubInfo(hubId);
-      if (info.pointer && info.members.includes(info.pointer)) {
-        return { kind: 'user', uid: info.pointer, selectedUid: info.pointer, info };
-      }
-      const own = await readUserTokens(callerUid);
-      if (own) return { kind: 'user', uid: callerUid, selectedUid: null, info };
-      const legacy = await db().doc(`kioskPrivate/${hubId}`).get();
-      const legacySpotify = legacy.exists ? legacy.get('spotify') : null;
-      if (legacySpotify && legacySpotify.refreshToken) {
-        return { kind: 'legacy', hubId, selectedUid: null, info };
-      }
-      return { kind: 'user', uid: callerUid, selectedUid: null, info };
-    }
-    return { kind: 'user', uid: callerUid, selectedUid: null, info: null };
-  }
+  const store = hubTokens(db, 'spotify');
 
   function basicAuth(cfg) {
     return Buffer.from(`${cfg.spotifyClientId}:${cfg.spotifyClientSecret}`).toString('base64');
   }
 
-  function accountRef(account) {
-    return account.kind === 'legacy'
-      ? db().doc(`kioskPrivate/${account.hubId}`)
-      : userTokenRef(account.uid);
-  }
-
   async function loadTokens(account) {
-    if (account.kind === 'legacy') {
-      const snap = await accountRef(account).get();
-      const spotify = snap.exists ? snap.get('spotify') : null;
-      if (!spotify || !spotify.refreshToken) {
-        throw new KioskProxyError('failed-precondition', 'Spotify is not linked yet.', { status: 'not_linked' });
-      }
-      return spotify;
-    }
-    const tokens = await readUserTokens(account.uid);
+    const tokens = await store.read(account.hubId);
     if (!tokens) {
       throw new KioskProxyError('failed-precondition', 'Spotify is not linked yet.', { status: 'not_linked' });
     }
     return tokens;
-  }
-
-  async function saveTokens(account, tokens) {
-    if (account.kind === 'legacy') {
-      await accountRef(account).set({ spotify: tokens }, { merge: true });
-    } else {
-      await accountRef(account).set(tokens, { merge: true });
-    }
   }
 
   async function spotifyAccessToken(account, cfg) {
@@ -429,12 +344,18 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
     }
     const json = await res.json();
     const next = {
-      ...tokens,
       accessToken: json.access_token,
       refreshToken: json.refresh_token || tokens.refreshToken,
       expiresAt: Date.now() + (json.expires_in || 3600) * 1000,
     };
-    await saveTokens(account, next);
+    const saved = await store.saveRefresh(account.hubId, tokens, next);
+    if (!saved) {
+      const current = await loadTokens(account);
+      if (current.linkId !== tokens.linkId || !current.accessToken) {
+        throw new KioskProxyError('unavailable', 'The hub Spotify account changed. Please try again.', { status: 'transient' });
+      }
+      return current.accessToken;
+    }
     return next.accessToken;
   }
 
@@ -465,58 +386,9 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
     return new KioskProxyError('permission-denied', NOT_ALLOWLISTED, { status: 'not_allowlisted' });
   }
 
-  /** Account summary for the kiosk panel: own link, hub members, selection. */
-  async function accountSummary(callerUid, hubId) {
-    const mine = await readUserTokens(callerUid);
-    const out = {
-      me: {
-        uid: callerUid,
-        linked: Boolean(mine),
-        displayName: mine ? mine.displayName || null : null,
-      },
-      hubId: hubId || null,
-      selectedUid: null,
-      members: [],
-      account: null,
-    };
-    let info = null;
-    if (hubId) {
-      info = await hubInfo(hubId);
-      out.selectedUid = info.pointer && info.members.includes(info.pointer) ? info.pointer : null;
-      for (const uid of info.members) {
-        const t = uid === callerUid ? mine : await readUserTokens(uid);
-        out.members.push({
-          uid,
-          name: memberName(info, uid),
-          linked: Boolean(t),
-          spotifyDisplayName: t ? t.displayName || null : null,
-        });
-      }
-    }
-    const account = await resolveAccount(callerUid, hubId);
-    if (account.kind === 'legacy') {
-      const legacy = await db().doc(`kioskPrivate/${hubId}`).get();
-      const s = legacy.get('spotify') || {};
-      out.account = { uid: s.linkedBy || null, displayName: s.displayName || null, linked: true, legacy: true };
-    } else {
-      const t = account.uid === callerUid ? mine : await readUserTokens(account.uid);
-      const member = out.members.find((m) => m.uid === account.uid);
-      out.account = {
-        uid: account.uid,
-        name: member ? member.name : null,
-        displayName: t ? t.displayName || null : null,
-        linked: Boolean(t),
-        legacy: false,
-      };
-    }
-    return { summary: out, account };
-  }
-
   async function playbackAccount(request) {
-    const uid = requireAuth(request, 'control Spotify');
-    const hubId = await optionalHub(request, uid, 'control Spotify');
-    const account = await resolveAccount(uid, hubId);
-    return { uid, hubId, account };
+    const { uid, hubId } = await requireMember(request, 'control Spotify');
+    return { uid, hubId, account: { hubId } };
   }
 
   function htmlPage(title, message) {
@@ -527,15 +399,13 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
   }
 
   return {
-    // Returns the Spotify authorize URL so the signed-in user can link
-    // their OWN Spotify account. hubId is optional.
+    // Returns the Spotify authorize URL so a hub member can link or replace
+    // the hub's shared Spotify account.
     kioskSpotifyAuthStart: onCall({ region }, async (request) => {
-      const uid = requireAuth(request, 'link Spotify');
-      await optionalHub(request, uid, 'link Spotify');
+      const { uid, hubId } = await requireMember(request, 'link Spotify');
       const cfg = config();
       if (!spotifyConfigured(cfg)) throw notConfigured('Spotify');
-      const nonce = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
-      const state = signOAuthState({ hubId: 'user', uid, nonce }, cfg.oauthStateSecret);
+      const state = signOAuthState({ hubId, uid, nonce: oauthNonce('spotify') }, cfg.oauthStateSecret);
       const url = new URL(buildSpotifyAuthorizeUrl({
         clientId: cfg.spotifyClientId,
         redirectUri: KIOSK_CALLBACK_URL,
@@ -561,8 +431,14 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
         return;
       }
       const verified = verifyOAuthState(req.query.state, cfg.oauthStateSecret);
-      if (!verified || verified.hubId !== 'user' || typeof req.query.code !== 'string') {
+      if (!verified || !isHubState(req.query.state, 'spotify') || typeof req.query.code !== 'string') {
         res.status(400).send(htmlPage('Spotify link expired', 'Spotify link expired or invalid. Start again from LoveHub.'));
+        return;
+      }
+      try {
+        await assertHubMember(verified.uid, verified.hubId, db(), 'link Spotify');
+      } catch (_) {
+        res.status(403).send(htmlPage('Spotify was not linked', 'You need to be a member of this hub to link Spotify.'));
         return;
       }
       const tokenRes = await fetch(SPOTIFY_TOKEN_URL, {
@@ -611,26 +487,26 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
         displayName,
         spotifyUserId,
       };
-      if (!record.refreshToken) {
-        // Re-authorisation can omit the refresh token; keep the stored one.
-        const prev = await readUserTokens(verified.uid);
-        if (prev) record.refreshToken = prev.refreshToken;
+      if (!(await store.saveLink(verified.hubId, record))) {
+        res.status(502).send(htmlPage('Spotify did not accept the link', 'Spotify did not return a lasting connection. Start again from LoveHub.'));
+        return;
       }
-      await userTokenRef(verified.uid).set(record, { merge: true });
+      const linked = displayName ? `${displayName} is linked` : 'Spotify is linked';
       res.status(200).send(htmlPage(
         'Spotify connected',
-        `${displayName ? `${displayName} is linked. ` : ''}You can close this tab and return to the kiosk.`,
+        linked + ' for this hub. Everyone in the hub can now use it. You can close this tab and return to the kiosk.',
       ));
     }),
 
-    // Playback state plus the per-user link summary for the panel.
+    // Playback state plus the hub account summary for the panel.
     kioskSpotifyState: onCall({ region }, async (request) => {
-      const uid = requireAuth(request, 'use Spotify');
+      await requireMember(request, 'use Spotify');
       const cfg = config();
       if (!spotifyConfigured(cfg)) throw notConfigured('Spotify');
       try {
-        const hubId = await optionalHub(request, uid, 'use Spotify');
-        const { summary, account } = await accountSummary(uid, hubId);
+        const { hubId } = await requireMember(request, 'use Spotify');
+        const account = { hubId };
+        const summary = store.summary(hubId, await store.read(hubId));
         if (!summary.account || !summary.account.linked) {
           return { ...normalizeSpotifyState(null, null), connected: false, link: summary, reason: 'not_linked' };
         }
@@ -692,6 +568,7 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
     }),
 
     kioskSpotifyDevices: onCall({ region }, async (request) => {
+      await requireMember(request, 'control Spotify');
       const cfg = config();
       if (!spotifyConfigured(cfg)) throw notConfigured('Spotify');
       try {
@@ -709,35 +586,15 @@ function createKioskFunctions({ assertHubMember, firestore, env = process.env })
       }
     }),
 
-    // Playback actions, plus account management:
-    //   { action: 'unlink' }                       removes the caller's own link
-    //   { action: 'selectAccount', accountUid }    hub pointer (null = signed-in user)
+    // Playback actions, plus { action: 'unlink' }, which removes the hub account.
     kioskSpotifyControl: onCall({ region }, async (request) => {
       const cfg = config();
       const data = request.data || {};
       try {
         if (data.action === 'unlink') {
-          const uid = requireAuth(request, 'unlink Spotify');
-          await userTokenRef(uid).delete();
+          const { hubId } = await requireMember(request, 'unlink Spotify');
+          await store.remove(hubId);
           return { ok: true };
-        }
-        if (data.action === 'selectAccount') {
-          const { hubId } = await requireMember(request, 'choose the kiosk Spotify account');
-          const target = data.accountUid;
-          if (target === null || target === undefined || target === '') {
-            const { FieldValue } = require('firebase-admin/firestore');
-            await hubRef(hubId).set({ kioskSpotifyUid: FieldValue.delete() }, { merge: true });
-            return { ok: true, selectedUid: null };
-          }
-          if (typeof target !== 'string') {
-            throw new KioskProxyError('invalid-argument', 'Unknown account.');
-          }
-          const info = await hubInfo(hubId);
-          if (!info.members.includes(target)) {
-            throw new KioskProxyError('permission-denied', 'That person is not a member of this hub.');
-          }
-          await hubRef(hubId).set({ kioskSpotifyUid: target }, { merge: true });
-          return { ok: true, selectedUid: target };
         }
         if (!spotifyConfigured(cfg)) throw notConfigured('Spotify');
         const { account } = await playbackAccount(request);

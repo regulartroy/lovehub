@@ -65,7 +65,7 @@ Needs Tom:
 
 4. Deploy the proxy (below), then call `kioskSpotifyAuthStart` for the hub
    and open the returned URL once to approve access. The refresh token is
-   stored server-side in `kioskPrivate/{hubId}`.
+   stored server-side in `kioskPrivate/spotify/hubs/{hubId}`. Each hub has one shared Spotify account; any hub member can link, change or unlink it. Sonos works the same way, storing tokens in `kioskPrivate/sonos/hubs/{hubId}`.
 
 ## Connecting Hive (one-time)
 

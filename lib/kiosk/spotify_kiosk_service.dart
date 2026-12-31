@@ -83,7 +83,7 @@ class SpotifyPlaybackState {
   /// Short status line for the panel (errors, "nothing playing").
   final String? message;
 
-  /// Which LoveHub users have linked Spotify (live proxy only).
+  /// The Spotify account linked to this hub (live proxy only).
   final SpotifyLinkInfo? link;
 
   /// `not_linked`, `not_allowlisted`, `reconnect`, `not_configured`, `error`.
@@ -93,7 +93,7 @@ class SpotifyPlaybackState {
   final bool supportsVolume;
 
   String get volumeDeviceKey {
-    final account = link?.accountUid ?? '';
+    final account = link?.identity ?? '';
     final device =
         activeDeviceId ??
         activeDevice?.id ??
@@ -333,7 +333,8 @@ class DemoSpotifyKioskService implements SpotifyKioskService {
     _emit(
       _state.copyWith(
         devices: [
-          for (final d in _state.devices) d.copyWith(isActive: d.id == deviceId),
+          for (final d in _state.devices)
+            d.copyWith(isActive: d.id == deviceId),
         ],
       ),
     );
@@ -361,75 +362,31 @@ class DemoSpotifyKioskService implements SpotifyKioskService {
   }
 }
 
-/// One hub member and whether they have linked their own Spotify.
-class SpotifyMemberLink {
-  const SpotifyMemberLink({
-    required this.uid,
-    required this.name,
-    required this.linked,
-    this.spotifyDisplayName,
-  });
-
-  final String uid;
-  final String name;
-  final bool linked;
-  final String? spotifyDisplayName;
-}
-
-/// Per-user Spotify linking summary returned by `kioskSpotifyState`.
+/// The hub's Spotify account, returned by `kioskSpotifyState`.
 class SpotifyLinkInfo {
   const SpotifyLinkInfo({
-    required this.meUid,
-    required this.meLinked,
-    this.meDisplayName,
-    this.selectedUid,
-    this.accountUid,
-    this.accountName,
-    this.accountDisplayName,
+    this.linkId,
+    this.displayName,
     this.accountLinked = false,
-    this.members = const [],
   });
 
-  final String meUid;
-  final bool meLinked;
-  final String? meDisplayName;
-
-  /// Hub pointer (`sharedHubs/{hubId}.kioskSpotifyUid`), null = signed-in user.
-  final String? selectedUid;
-  final String? accountUid;
-  final String? accountName;
-  final String? accountDisplayName;
+  /// Identifies one linking of the hub's account, including a replacement.
+  final String? linkId;
+  final String? displayName;
   final bool accountLinked;
-  final List<SpotifyMemberLink> members;
+
+  String? get accountDisplayName => displayName;
+
+  String get identity =>
+      accountLinked ? (linkId ?? displayName ?? 'linked') : '';
 
   static SpotifyLinkInfo? fromMap(dynamic raw) {
     if (raw is! Map) return null;
-    final me = raw['me'] is Map ? raw['me'] as Map : const {};
-    final account = raw['account'] is Map ? raw['account'] as Map : null;
-    final members = <SpotifyMemberLink>[];
-    if (raw['members'] is List) {
-      for (final m in raw['members'] as List) {
-        if (m is! Map || m['uid'] is! String) continue;
-        members.add(
-          SpotifyMemberLink(
-            uid: m['uid'] as String,
-            name: (m['name'] as String?) ?? 'Member',
-            linked: m['linked'] == true,
-            spotifyDisplayName: m['spotifyDisplayName'] as String?,
-          ),
-        );
-      }
-    }
+    final account = raw['account'] is Map ? raw['account'] as Map : const {};
     return SpotifyLinkInfo(
-      meUid: (me['uid'] as String?) ?? '',
-      meLinked: me['linked'] == true,
-      meDisplayName: me['displayName'] as String?,
-      selectedUid: raw['selectedUid'] as String?,
-      accountUid: account?['uid'] as String?,
-      accountName: account?['name'] as String?,
-      accountDisplayName: account?['displayName'] as String?,
-      accountLinked: account?['linked'] == true,
-      members: members,
+      linkId: account['linkId'] as String?,
+      displayName: account['displayName'] as String?,
+      accountLinked: account['linked'] == true,
     );
   }
 }
@@ -437,10 +394,10 @@ class SpotifyLinkInfo {
 /// Message shown when Spotify refuses an account that is not on the
 /// developer app's allowlist.
 const spotifyNotAllowlistedMessage =
-    'Ask Tom to add your Spotify email to LoveHub.';
+    "Spotify hasn't allowed this account yet. Ask Tom to add its email to the LoveHub Spotify app.";
 
 /// Calls the LoveHub backend proxy (`kioskSpotify*` Cloud Functions), which
-/// holds each user's Spotify tokens server-side.
+/// holds each hub's Spotify tokens server-side.
 class ProxySpotifyKioskService implements SpotifyKioskService {
   ProxySpotifyKioskService({
     required this.hubId,
@@ -551,9 +508,7 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
               ),
               artUrl: t['artUrl'] as String?,
             ),
-      position: Duration(
-        milliseconds: (m['positionMs'] as num?)?.toInt() ?? 0,
-      ),
+      position: Duration(milliseconds: (m['positionMs'] as num?)?.toInt() ?? 0),
       volumePercent: (m['volumePercent'] as num?)?.toInt() ?? 0,
       devices: devices,
       message: m['message'] as String?,
@@ -570,8 +525,9 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
       final details = error.details;
       final status = details is Map ? details['status'] : null;
       if (status == 'not_allowlisted') return spotifyNotAllowlistedMessage;
-      if (status == 'not_configured' || error.code == 'unavailable' &&
-          (error.message ?? '').contains('not configured')) {
+      if (status == 'not_configured' ||
+          error.code == 'unavailable' &&
+              (error.message ?? '').contains('not configured')) {
         return 'Spotify is not set up on the server yet.';
       }
       if (error.code == 'unauthenticated' && status == 'reconnect') {
@@ -631,7 +587,8 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
       }
       var next = parseState(data);
       _backoff.succeed();
-      final sameAccount = _state.link?.accountUid == next.link?.accountUid;
+      final sameAccount =
+          (_state.link?.identity ?? '') == (next.link?.identity ?? '');
       if (data['preservePlayback'] == true &&
           sameAccount &&
           _state.connected &&
@@ -710,7 +667,7 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
   Future<void> _control(Map<String, dynamic> payload) async {
     if (_disposed) return;
     final action = payload['action'];
-    final changesAccount = action == 'unlink' || action == 'selectAccount';
+    final changesAccount = action == 'unlink';
     if (!changesAccount && _backoff.blocked && _lastRateLimited) {
       _errors.add(
         'Spotify is receiving too many requests. Please wait a moment.',
@@ -883,7 +840,7 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
     await setVolume(preset.volumePercent);
   }
 
-  /// Starts linking the signed-in user's own Spotify. Returns the URL.
+  /// Starts linking or replacing this hub's Spotify. Returns the URL.
   Future<String?> startLink() async {
     try {
       final data = _map(await _call('kioskSpotifyAuthStart', {'hubId': hubId}));
@@ -894,13 +851,8 @@ class ProxySpotifyKioskService implements SpotifyKioskService {
     }
   }
 
-  /// Removes the signed-in user's own Spotify link.
-  Future<void> unlinkMine() => _control({'action': 'unlink'});
-
-  /// Chooses which member's linked account this hub's kiosk controls.
-  /// Null means "whoever is signed in on the kiosk".
-  Future<void> selectAccount(String? uid) =>
-      _control({'action': 'selectAccount', 'accountUid': uid});
+  /// Removes this hub's Spotify link.
+  Future<void> unlink() => _control({'action': 'unlink'});
 
   @override
   void dispose() {

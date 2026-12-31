@@ -49,9 +49,8 @@ class _Backend {
       },
     ],
     'link': {
-      'me': {'uid': 'u1', 'linked': true},
-      'account': {'uid': 'u1', 'linked': true},
-      'members': [],
+      'hubId': 'hub',
+      'account': {'linkId': 'l1', 'displayName': 'House', 'linked': true},
     },
   };
 
@@ -224,7 +223,7 @@ void main() {
       await tester.pump();
       expect(s.state.track, isNull);
       await tester.pump(const Duration(milliseconds: 100));
-    expect(find.text('Nothing playing'), findsOneWidget);
+      expect(find.text('Nothing playing'), findsOneWidget);
       await unmount(tester, s, n);
     },
   );

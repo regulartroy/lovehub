@@ -2,19 +2,16 @@
 
 // LoveHub home-kiosk Sonos proxy (official Sonos Control API, cloud OAuth).
 //
-// Mirrors the per-user Spotify pattern:
-// - Every signed-in LoveHub user can link their OWN Sonos account.
-// - Tokens live server-side only in `kioskPrivate/sonos/users/{uid}`
+// Mirrors the per-hub Spotify pattern:
+// - Any hub member can link, replace or unlink the hub's shared Sonos account.
+// - Tokens live server-side only in `kioskPrivate/sonos/hubs/{hubId}`
 //   (covered by the deny-all `kioskPrivate/{document=**}` rule).
-// - A hub chooses which member's linked Sonos account its kiosk controls via
-//   `sharedHubs/{hubId}.kioskSonosUid`; with no pointer the kiosk uses the
-//   signed-in user's own account.
 // - Reads SONOS_CLIENT_ID / SONOS_CLIENT_SECRET (and KIOSK_OAUTH_STATE_SECRET)
 //   from env. Until they exist every Sonos endpoint answers not_configured
 //   (HTTP 503 for the callback; callables report status 'not_configured').
 
-const crypto = require('node:crypto');
 const { KioskProxyError, signOAuthState, verifyOAuthState } = require('./kiosk_proxy');
+const { hubTokens, oauthNonce, isHubState } = require('./kiosk_hub_tokens');
 const { createCooldowns, logProviderFailure, providerError } = require('./kiosk_media_errors');
 
 const SONOS_AUTH_URL = 'https://api.sonos.com/login/v3/oauth';
@@ -32,7 +29,6 @@ const SONOS_ACTIONS = new Set([
   'volume',
   'favorite',
   'unlink',
-  'selectAccount',
 ]);
 
 function readSonosConfig(env = process.env) {
@@ -161,8 +157,7 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
   const config = () => readSonosConfig(env);
   const cooldowns = createCooldowns(KioskProxyError, 'Sonos');
   const db = () => firestore();
-  const userTokenRef = (uid) => db().doc(`kioskPrivate/sonos/users/${uid}`);
-  const hubRef = (hubId) => db().collection('sharedHubs').doc(hubId);
+  const store = hubTokens(db, 'sonos');
 
   function notConfigured() {
     return new HttpsError('unavailable', 'Sonos is not configured yet.', { status: 'not_configured' });
@@ -172,17 +167,6 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
     const uid = request.auth && request.auth.uid;
     if (!uid) throw new HttpsError('unauthenticated', `Sign in to ${action}.`);
     return uid;
-  }
-
-  async function optionalHub(request, uid, action) {
-    const hubId = request.data && request.data.hubId;
-    if (hubId === undefined || hubId === null || hubId === '') return null;
-    try {
-      await assertHubMember(uid, hubId, db(), action);
-    } catch (error) {
-      throw new HttpsError(error.code || 'permission-denied', error.message);
-    }
-    return hubId;
   }
 
   async function requireMember(request, action) {
@@ -202,41 +186,11 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
     return new HttpsError('internal', 'Sonos proxy error.');
   }
 
-  async function readUserTokens(uid) {
-    const snap = await userTokenRef(uid).get();
-    if (!snap.exists) return null;
-    const data = snap.data() || {};
-    return data.refreshToken ? data : null;
-  }
-
-  async function hubInfo(hubId) {
-    const snap = await hubRef(hubId).get();
-    const data = snap.exists ? snap.data() || {} : {};
-    const profiles = data.memberProfiles && typeof data.memberProfiles === 'object' ? data.memberProfiles : {};
-    const members = Array.isArray(data.members)
-      ? data.members.filter((m) => typeof m === 'string')
-      : Object.keys(profiles);
-    const pointer = typeof data.kioskSonosUid === 'string' && data.kioskSonosUid ? data.kioskSonosUid : null;
-    return { members, profiles, pointer };
-  }
-
-  function memberName(info, uid) {
-    const p = info && info.profiles && info.profiles[uid];
-    return (p && typeof p.displayName === 'string' && p.displayName) || null;
-  }
-
-  async function resolveAccount(callerUid, hubId) {
-    if (!hubId) return { uid: callerUid, info: null };
-    const info = await hubInfo(hubId);
-    if (info.pointer && info.members.includes(info.pointer)) return { uid: info.pointer, info };
-    return { uid: callerUid, info };
-  }
-
   const basicAuth = (cfg) =>
     Buffer.from(`${cfg.sonosClientId}:${cfg.sonosClientSecret}`).toString('base64');
 
-  async function accessToken(uid, cfg) {
-    const tokens = await readUserTokens(uid);
+  async function accessToken(hubId, cfg) {
+    const tokens = await store.read(hubId);
     if (!tokens) {
       throw new KioskProxyError('failed-precondition', 'Sonos is not linked yet.', { status: 'not_linked' });
     }
@@ -251,7 +205,7 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
       },
       body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refreshToken }),
     });
-    if (res.status === 429) throw cooldowns.limit(uid, res);
+    if (res.status === 429) throw cooldowns.limit(hubId, res);
     if (res.status >= 500 || res.status === 408) {
       logProviderFailure('Sonos', 'refresh', res.status);
       throw new KioskProxyError('unavailable', 'Sonos is temporarily unavailable.', { status: 'transient' });
@@ -260,21 +214,25 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
       throw new KioskProxyError('unauthenticated', 'Sonos needs reconnecting.', { status: 'reconnect' });
     }
     const json = await res.json();
-    await userTokenRef(uid).set(
-      {
-        accessToken: json.access_token,
-        refreshToken: json.refresh_token || tokens.refreshToken,
-        expiresAt: Date.now() + (json.expires_in || 86400) * 1000,
-      },
-      { merge: true },
-    );
+    const saved = await store.saveRefresh(hubId, tokens, {
+      accessToken: json.access_token,
+      refreshToken: json.refresh_token || tokens.refreshToken,
+      expiresAt: Date.now() + (json.expires_in || 86400) * 1000,
+    });
+    if (!saved) {
+      const current = await store.read(hubId);
+      if (!current || current.linkId !== tokens.linkId || !current.accessToken) {
+        throw new KioskProxyError('unavailable', 'The hub Sonos account changed. Please try again.', { status: 'transient' });
+      }
+      return current.accessToken;
+    }
     return json.access_token;
   }
 
-  async function sonosFetch(uid, cfg, method, path, body) {
-    cooldowns.check(uid);
-    const token = await accessToken(uid, cfg);
-    cooldowns.check(uid);
+  async function sonosFetch(hubId, cfg, method, path, body) {
+    cooldowns.check(hubId);
+    const token = await accessToken(hubId, cfg);
+    cooldowns.check(hubId);
     let res;
     try {
       res = await fetch(`${SONOS_API}${path}`, {
@@ -289,7 +247,7 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
       logProviderFailure('Sonos', method, 0, 'network');
       throw new KioskProxyError('unavailable', 'Could not reach Sonos. Please try again.', { status: 'transient' });
     }
-    if (res.status === 429) throw cooldowns.limit(uid, res);
+    if (res.status === 429) throw cooldowns.limit(hubId, res);
     return res;
   }
 
@@ -302,28 +260,8 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
     }
   }
 
-  async function summary(callerUid, hubId) {
-    const mine = await readUserTokens(callerUid);
-    const out = {
-      me: { uid: callerUid, linked: Boolean(mine) },
-      hubId: hubId || null,
-      selectedUid: null,
-      members: [],
-      account: null,
-    };
-    if (hubId) {
-      const info = await hubInfo(hubId);
-      out.selectedUid = info.pointer && info.members.includes(info.pointer) ? info.pointer : null;
-      for (const uid of info.members) {
-        const t = uid === callerUid ? mine : await readUserTokens(uid);
-        out.members.push({ uid, name: memberName(info, uid), linked: Boolean(t) });
-      }
-    }
-    const account = await resolveAccount(callerUid, hubId);
-    const t = account.uid === callerUid ? mine : await readUserTokens(account.uid);
-    const member = out.members.find((m) => m.uid === account.uid);
-    out.account = { uid: account.uid, name: member ? member.name : null, linked: Boolean(t) };
-    return { link: out, accountUid: account.uid };
+  async function summary(hubId) {
+    return store.summary(hubId, await store.read(hubId));
   }
 
   function htmlPage(title, message) {
@@ -336,12 +274,10 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
 
   return {
     kioskSonosAuthStart: onCall({ region }, async (request) => {
-      const uid = requireAuth(request, 'link Sonos');
-      await optionalHub(request, uid, 'link Sonos');
+      const { uid, hubId } = await requireMember(request, 'link Sonos');
       const cfg = config();
       if (!sonosConfigured(cfg)) throw notConfigured();
-      const nonce = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
-      const state = signOAuthState({ hubId: 'sonos', uid, nonce }, cfg.oauthStateSecret);
+      const state = signOAuthState({ hubId, uid, nonce: oauthNonce('sonos') }, cfg.oauthStateSecret);
       return {
         url: buildSonosAuthorizeUrl({ clientId: cfg.sonosClientId, redirectUri: KIOSK_SONOS_CALLBACK_URL, state }),
         redirectUri: KIOSK_SONOS_CALLBACK_URL,
@@ -360,8 +296,14 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
         return;
       }
       const verified = verifyOAuthState(req.query.state, cfg.oauthStateSecret);
-      if (!verified || verified.hubId !== 'sonos' || typeof req.query.code !== 'string') {
+      if (!verified || !isHubState(req.query.state, 'sonos') || typeof req.query.code !== 'string') {
         res.status(400).send(htmlPage('Sonos link expired', 'Sonos link expired or invalid. Start again from LoveHub.'));
+        return;
+      }
+      try {
+        await assertHubMember(verified.uid, verified.hubId, db(), 'link Sonos');
+      } catch (_) {
+        res.status(403).send(htmlPage('Sonos was not linked', 'You need to be a member of this hub to link Sonos.'));
         return;
       }
       const tokenRes = await fetch(SONOS_TOKEN_URL, {
@@ -381,36 +323,46 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
         return;
       }
       const json = await tokenRes.json();
+      let household = null;
+      try {
+        const hh = await jsonOrNull(await fetch(SONOS_API + '/households', {
+          headers: { Authorization: 'Bearer ' + json.access_token },
+        }));
+        household = hh && Array.isArray(hh.households) ? hh.households[0] || null : null;
+      } catch (_) {
+        // The household name is only used for display.
+      }
       const record = {
-        refreshToken: json.refresh_token,
-        accessToken: json.access_token,
+        refreshToken: json.refresh_token || null,
+        accessToken: json.access_token || null,
         expiresAt: Date.now() + (json.expires_in || 86400) * 1000,
         linkedBy: verified.uid,
         linkedAt: Date.now(),
+        displayName: household && household.name ? household.name : null,
+        sonosUserId: household && household.id ? household.id : null,
       };
-      if (!record.refreshToken) {
-        const prev = await readUserTokens(verified.uid);
-        if (prev) record.refreshToken = prev.refreshToken;
+      if (!(await store.saveLink(verified.hubId, record))) {
+        res.status(502).send(htmlPage('Sonos did not accept the link', 'Sonos did not return a lasting connection. Start again from LoveHub.'));
+        return;
       }
-      await userTokenRef(verified.uid).set(record, { merge: true });
-      res.status(200).send(htmlPage('Sonos connected', 'You can close this tab and return to the kiosk.'));
+      res.status(200).send(htmlPage('Sonos connected', 'Sonos is linked for this hub. Everyone in the hub can now use it. You can close this tab and return to the kiosk.'));
     }),
 
     // Groups/rooms with playback + volume, favourites, and link summary.
     kioskSonosState: onCall({ region }, async (request) => {
-      const uid = requireAuth(request, 'use Sonos');
+      requireAuth(request, 'use Sonos');
       const cfg = config();
       if (!sonosConfigured(cfg)) {
         // Still tell the panel it is waiting for credentials.
         return { configured: false, connected: false, reason: 'not_configured', groups: [], favorites: [] };
       }
       try {
-        const hubId = await optionalHub(request, uid, 'use Sonos');
-        const { link, accountUid } = await summary(uid, hubId);
+        const { hubId } = await requireMember(request, 'use Sonos');
+        const link = await summary(hubId);
         if (!link.account || !link.account.linked) {
           return { configured: true, connected: false, reason: 'not_linked', groups: [], favorites: [], link };
         }
-        const hhRes = await sonosFetch(accountUid, cfg, 'GET', '/households');
+        const hhRes = await sonosFetch(hubId, cfg, 'GET', '/households');
         if (hhRes.status === 401) {
           return { configured: true, connected: false, reason: 'reconnect', groups: [], favorites: [], link };
         }
@@ -445,7 +397,7 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
           }
         };
         const groupsRes = await sonosFetch(
-          accountUid, cfg, 'GET', '/households/' + encodeURIComponent(householdId) + '/groups',
+          hubId, cfg, 'GET', '/households/' + encodeURIComponent(householdId) + '/groups',
         );
         const groupsJson = await jsonOrNull(groupsRes);
         if (!groupsRes.ok || !groupsJson) {
@@ -457,9 +409,9 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
           ((groupsJson && groupsJson.groups) || []).map(async (g) => {
             const id = encodeURIComponent(g.id);
             const [playback, volume, metadata] = await Promise.all([
-              transientDetail(sonosFetch(accountUid, cfg, 'GET', '/groups/' + id + '/playback')),
-              transientDetail(sonosFetch(accountUid, cfg, 'GET', '/groups/' + id + '/groupVolume')),
-              transientDetail(sonosFetch(accountUid, cfg, 'GET', '/groups/' + id + '/playbackMetadata')),
+              transientDetail(sonosFetch(hubId, cfg, 'GET', '/groups/' + id + '/playback')),
+              transientDetail(sonosFetch(hubId, cfg, 'GET', '/groups/' + id + '/groupVolume')),
+              transientDetail(sonosFetch(hubId, cfg, 'GET', '/groups/' + id + '/playbackMetadata')),
             ]);
             details[g.id] = { playback, volume, metadata };
           }),
@@ -467,7 +419,7 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
         if (transient) throw transient;
         const favorites = normalizeSonosFavorites(
           await transientDetail(
-            sonosFetch(accountUid, cfg, 'GET', '/households/' + encodeURIComponent(householdId) + '/favorites'),
+            sonosFetch(hubId, cfg, 'GET', '/households/' + encodeURIComponent(householdId) + '/favorites'),
           ),
         );
         if (transient) throw transient;
@@ -489,34 +441,17 @@ function createSonosFunctions({ assertHubMember, firestore, env = process.env })
       const data = request.data || {};
       try {
         if (data.action === 'unlink') {
-          const uid = requireAuth(request, 'unlink Sonos');
-          await userTokenRef(uid).delete();
+          const { hubId } = await requireMember(request, 'unlink Sonos');
+          await store.remove(hubId);
           return { ok: true };
         }
-        if (data.action === 'selectAccount') {
-          const { hubId } = await requireMember(request, 'choose the kiosk Sonos account');
-          const target = data.accountUid;
-          if (target === null || target === undefined || target === '') {
-            const { FieldValue } = require('firebase-admin/firestore');
-            await hubRef(hubId).set({ kioskSonosUid: FieldValue.delete() }, { merge: true });
-            return { ok: true, selectedUid: null };
-          }
-          if (typeof target !== 'string') throw new KioskProxyError('invalid-argument', 'Unknown account.');
-          const info = await hubInfo(hubId);
-          if (!info.members.includes(target)) {
-            throw new KioskProxyError('permission-denied', 'That person is not a member of this hub.');
-          }
-          await hubRef(hubId).set({ kioskSonosUid: target }, { merge: true });
-          return { ok: true, selectedUid: target };
-        }
-        const uid = requireAuth(request, 'control Sonos');
+        requireAuth(request, 'control Sonos');
         const cfg = config();
         if (!sonosConfigured(cfg)) throw notConfigured();
-        const hubId = await optionalHub(request, uid, 'control Sonos');
-        const account = await resolveAccount(uid, hubId);
+        const { hubId } = await requireMember(request, 'control Sonos');
         const control = parseSonosControl(data);
         const call = sonosControlRequest(control);
-        const res = await sonosFetch(account.uid, cfg, call.method, call.path, call.body);
+        const res = await sonosFetch(hubId, cfg, call.method, call.path, call.body);
         if (!res.ok) {
           const info = await providerError(res);
           logProviderFailure('Sonos', control.action, res.status, info.reason);

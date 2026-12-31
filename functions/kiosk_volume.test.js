@@ -8,8 +8,8 @@ const { retryAfterSeconds } = require('./kiosk_media_errors');
 function fixture(t) {
   const tokens = { refreshToken: 'refresh', accessToken: 'access', expiresAt: Date.now() + 3600000 };
   const data = {
-    'kioskPrivate/spotify/users/u1': tokens,
-    'kioskPrivate/sonos/users/u1': tokens,
+    'kioskPrivate/spotify/hubs/h1': tokens,
+    'kioskPrivate/sonos/hubs/h1': tokens,
   };
   const doc = (path) => ({
     get: async () => ({
@@ -66,7 +66,7 @@ function fixture(t) {
     if (url.pathname.endsWith('/favorites')) return json(200, { items: [] });
     return json(200, {});
   });
-  const call = (fns, name, body = {}) => fns[name].run({ auth: { uid: 'u1' }, data: body });
+  const call = (fns, name, body = {}) => fns[name].run({ auth: { uid: 'u1' }, data: { hubId: 'h1', ...body } });
   f.state = () => call(spotify, 'kioskSpotifyState');
   f.devicesState = () => call(spotify, 'kioskSpotifyDevices');
   f.send = (body) => call(spotify, 'kioskSpotifyControl', body);

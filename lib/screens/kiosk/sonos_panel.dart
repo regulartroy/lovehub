@@ -8,7 +8,7 @@ import '../../widgets/dashboard/dashboard_theme.dart';
 
 const _sonosTint = Color(0xFFE0E0E0);
 
-/// Sonos panel for the kiosk: per-user linking, groups/rooms with
+/// Sonos panel for the kiosk: one account per hub, groups/rooms with
 /// play/pause/skip/volume, and favourites. Shows a "not set up yet" state
 /// until the Sonos developer credentials exist on the server.
 class SonosPanel extends StatefulWidget {
@@ -50,51 +50,28 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
     if (url != null) openKioskLinkPage(url);
   }
 
-  Future<void> _pickAccount(SonosLinkInfo link) async {
-    final choice = await showModalBottomSheet<String>(
+  Future<void> _unlink() async {
+    final ok = await showDialog<bool>(
       context: context,
-      backgroundColor: DashboardTheme.surface,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(
-              padding: EdgeInsets.all(14),
-              child: Text(
-                'Which Sonos account should the kiosk use?',
-                style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
-              ),
-            ),
-            ListTile(
-              leading: Icon(
-                link.selectedUid == null ? Icons.radio_button_checked : Icons.radio_button_off,
-                color: _sonosTint,
-              ),
-              title: const Text(
-                'Whoever is signed in on the kiosk',
-                style: TextStyle(color: Colors.white),
-              ),
-              onTap: () => Navigator.pop(ctx, ''),
-            ),
-            for (final m in link.members)
-              ListTile(
-                leading: Icon(
-                  link.selectedUid == m.uid ? Icons.radio_button_checked : Icons.radio_button_off,
-                  color: _sonosTint,
-                ),
-                title: Text(m.name, style: const TextStyle(color: Colors.white)),
-                subtitle: Text(
-                  m.linked ? 'Linked' : 'Not linked yet',
-                  style: const TextStyle(color: DashboardTheme.inkMuted),
-                ),
-                onTap: () => Navigator.pop(ctx, m.uid),
-              ),
-          ],
+      builder: (ctx) => AlertDialog(
+        title: const Text("Unlink this hub's Sonos?"),
+        content: const Text(
+          'This removes Sonos from this hub for every member. '
+          'Any hub member can link an account again at any time.',
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Unlink'),
+          ),
+        ],
       ),
     );
-    if (choice == null) return;
-    await widget.service.selectAccount(choice.isEmpty ? null : choice);
+    if (ok == true && mounted) await widget.service.unlink();
   }
 
   @override
@@ -170,8 +147,8 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
           padding: EdgeInsets.all(12),
           child: Text(
             'Sonos control will appear here once the Sonos developer '
-            'integration is registered. Each person will then be able to '
-            'link their own Sonos account.',
+            'integration is registered. Any hub member will then be able '
+            'to link a Sonos account for this hub.',
             key: Key('kiosk-sonos-setup-message'),
             textAlign: TextAlign.center,
             style: TextStyle(color: DashboardTheme.inkMuted, fontSize: 13),
@@ -183,55 +160,49 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                link == null
-                    ? ''
-                    : link.meLinked
-                    ? 'Your Sonos: linked'
-                    : 'Your Sonos: not linked',
-                style: const TextStyle(color: DashboardTheme.inkMuted, fontSize: 12),
+        if (link != null)
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 4,
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  link.accountLinked
+                      ? 'Sonos: ${link.displayName == null || link.displayName!.isEmpty ? 'linked' : link.displayName}'
+                      : 'Sonos: not linked',
+                  key: const Key('kiosk-sonos-account'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: DashboardTheme.inkMuted,
+                    fontSize: 12,
+                  ),
+                ),
               ),
-            ),
-            if (link != null && !link.meLinked)
               TextButton(
                 key: const Key('kiosk-sonos-link'),
                 onPressed: _linking ? null : _link,
-                child: const Text('Link my Sonos'),
+                child: Text(
+                  link.accountLinked
+                      ? 'Change account'
+                      : 'Link Sonos for this hub',
+                ),
               ),
-            if (link != null && link.meLinked)
-              TextButton(
-                key: const Key('kiosk-sonos-unlink'),
-                onPressed: widget.service.unlinkMine,
-                child: const Text('Unlink'),
-              ),
-          ],
-        ),
-        if (link != null && link.members.isNotEmpty)
-          TextButton.icon(
-            key: const Key('kiosk-sonos-account-picker'),
-            onPressed: () => _pickAccount(link),
-            icon: const Icon(Icons.switch_account_rounded, size: 16),
-            label: Text(
-              link.selectedUid == null
-                  ? 'Kiosk uses whoever is signed in'
-                  : 'Kiosk uses ${link.accountName ?? 'a hub member'}',
-            ),
+              if (link.accountLinked)
+                TextButton(
+                  key: const Key('kiosk-sonos-unlink'),
+                  onPressed: _unlink,
+                  child: const Text('Unlink'),
+                ),
+            ],
           ),
         if (!s.connected)
           Expanded(
             child: Center(
               child: Text(
-                s.reason == 'reconnect'
-                    ? 'Sonos needs reconnecting.'
-                    : link != null &&
-                          !link.accountLinked &&
-                          link.accountUid != null &&
-                          link.accountUid != link.meUid
-                    ? '${link.accountName ?? 'That person'} has not linked Sonos yet.'
-                    : 'Link your Sonos to control the speakers from here.',
+                s.reason == 'reconnect' ? 'Sonos needs reconnecting.' : 'Link Sonos for this hub to control the speakers from here.',
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white, fontSize: 14),
               ),
@@ -246,12 +217,16 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
   Widget _groups(SonosKioskState s) {
     if (s.groups.isEmpty) {
       return const Center(
-        child: Text('No Sonos speakers found.', style: TextStyle(color: DashboardTheme.inkMuted)),
+        child: Text(
+          'No Sonos speakers found.',
+          style: TextStyle(color: DashboardTheme.inkMuted),
+        ),
       );
     }
     final selected = s.groups.firstWhere(
       (g) => g.id == _selectedGroup,
-      orElse: () => s.groups.firstWhere((g) => g.isPlaying, orElse: () => s.groups.first),
+      orElse: () =>
+          s.groups.firstWhere((g) => g.isPlaying, orElse: () => s.groups.first),
     );
     return ListView(
       children: [
@@ -270,17 +245,26 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 8),
         Text(
-          selected.track?.title.isNotEmpty == true ? selected.track!.title : 'Nothing playing',
+          selected.track?.title.isNotEmpty == true
+              ? selected.track!.title
+              : 'Nothing playing',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+          ),
         ),
         if (selected.track != null)
           Text(
             selected.track!.artist,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: DashboardTheme.inkMuted, fontSize: 13),
+            style: const TextStyle(
+              color: DashboardTheme.inkMuted,
+              fontSize: 13,
+            ),
           ),
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -289,7 +273,10 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
               key: const Key('kiosk-sonos-prev'),
               tooltip: 'Previous',
               onPressed: () => widget.service.previous(selected.id),
-              icon: const Icon(Icons.skip_previous_rounded, color: Colors.white),
+              icon: const Icon(
+                Icons.skip_previous_rounded,
+                color: Colors.white,
+              ),
             ),
             IconButton(
               key: const Key('kiosk-sonos-play'),
@@ -298,7 +285,9 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
                   ? widget.service.pause(selected.id)
                   : widget.service.play(selected.id),
               icon: Icon(
-                selected.isPlaying ? Icons.pause_circle_filled_rounded : Icons.play_circle_fill_rounded,
+                selected.isPlaying
+                    ? Icons.pause_circle_filled_rounded
+                    : Icons.play_circle_fill_rounded,
                 color: Colors.white,
                 size: 44,
               ),
@@ -325,7 +314,12 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
           const SizedBox(height: 4),
           const Text(
             'FAVOURITES',
-            style: TextStyle(color: DashboardTheme.inkMuted, fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.2),
+            style: TextStyle(
+              color: DashboardTheme.inkMuted,
+              fontSize: 11,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 1.2,
+            ),
           ),
           const SizedBox(height: 4),
           Wrap(
@@ -337,7 +331,8 @@ class _SonosPanelState extends State<SonosPanel> with WidgetsBindingObserver {
                   key: Key('kiosk-sonos-fav-${f.id}'),
                   avatar: const Icon(Icons.star_rounded, size: 16),
                   label: Text(f.name),
-                  onPressed: () => widget.service.playFavorite(selected.id, f.id),
+                  onPressed: () =>
+                      widget.service.playFavorite(selected.id, f.id),
                 ),
             ],
           ),

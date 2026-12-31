@@ -49,57 +49,28 @@ class SonosFavorite {
   final String? imageUrl;
 }
 
-class SonosMemberLink {
-  const SonosMemberLink({required this.uid, required this.name, required this.linked});
-  final String uid;
-  final String name;
-  final bool linked;
-}
-
 class SonosLinkInfo {
   const SonosLinkInfo({
-    required this.meUid,
-    required this.meLinked,
-    this.selectedUid,
-    this.accountUid,
-    this.accountName,
+    this.linkId,
+    this.displayName,
     this.accountLinked = false,
-    this.members = const [],
   });
 
-  final String meUid;
-  final bool meLinked;
-  final String? selectedUid;
-  final String? accountUid;
-  final String? accountName;
+  /// Identifies one linking of the hub's account, including a replacement.
+  final String? linkId;
+  final String? displayName;
   final bool accountLinked;
-  final List<SonosMemberLink> members;
+
+  String get identity =>
+      accountLinked ? (linkId ?? displayName ?? 'linked') : '';
 
   static SonosLinkInfo? fromMap(dynamic raw) {
     if (raw is! Map) return null;
-    final me = raw['me'] is Map ? raw['me'] as Map : const {};
-    final account = raw['account'] is Map ? raw['account'] as Map : null;
-    final members = <SonosMemberLink>[];
-    if (raw['members'] is List) {
-      for (final m in raw['members'] as List) {
-        if (m is! Map || m['uid'] is! String) continue;
-        members.add(
-          SonosMemberLink(
-            uid: m['uid'] as String,
-            name: (m['name'] as String?) ?? 'Member',
-            linked: m['linked'] == true,
-          ),
-        );
-      }
-    }
+    final account = raw['account'] is Map ? raw['account'] as Map : const {};
     return SonosLinkInfo(
-      meUid: (me['uid'] as String?) ?? '',
-      meLinked: me['linked'] == true,
-      selectedUid: raw['selectedUid'] as String?,
-      accountUid: account?['uid'] as String?,
-      accountName: account?['name'] as String?,
-      accountLinked: account?['linked'] == true,
-      members: members,
+      linkId: account['linkId'] as String?,
+      displayName: account['displayName'] as String?,
+      accountLinked: account['linked'] == true,
     );
   }
 }
@@ -182,7 +153,7 @@ class SonosKioskState {
   }
 }
 
-/// Talks to the `kioskSonos*` Cloud Functions (per-user Sonos linking).
+/// Talks to the `kioskSonos*` Cloud Functions (one Sonos account per hub).
 class SonosKioskService {
   SonosKioskService({
     required this.hubId,
@@ -225,7 +196,10 @@ class SonosKioskService {
   SonosKioskState get state => _state;
   Stream<SonosKioskState> get changes => _controller.stream;
 
-  static Future<dynamic> _firebaseCall(String name, Map<String, dynamic> data) async {
+  static Future<dynamic> _firebaseCall(
+    String name,
+    Map<String, dynamic> data,
+  ) async {
     final functions = FirebaseFunctions.instanceFor(region: 'europe-west2');
     final result = await functions
         .httpsCallable(
@@ -323,7 +297,8 @@ class SonosKioskService {
       if (data is! Map) throw const FormatException('Invalid Sonos state');
       final parsed = SonosKioskState.parse(data);
       _backoff.succeed();
-      final sameAccount = _state.link?.accountUid == parsed.link?.accountUid;
+      final sameAccount =
+          (_state.link?.identity ?? '') == (parsed.link?.identity ?? '');
       if (!parsed.connected || !sameAccount) {
         _clearVolumeHolds();
         _volumeBlocked.clear();
@@ -403,7 +378,7 @@ class SonosKioskService {
   Future<void> _control(Map<String, dynamic> payload) async {
     if (_disposed) return;
     final action = payload['action'];
-    final changesAccount = action == 'unlink' || action == 'selectAccount';
+    final changesAccount = action == 'unlink';
     if (!changesAccount && _backoff.blocked && _lastRateLimited) {
       _errors.add(
         'Sonos is receiving too many requests. Please wait a moment.',
@@ -442,9 +417,12 @@ class SonosKioskService {
     await refresh();
   }
 
-  Future<void> play(String groupId) => _control({'action': 'play', 'groupId': groupId});
-  Future<void> pause(String groupId) => _control({'action': 'pause', 'groupId': groupId});
-  Future<void> next(String groupId) => _control({'action': 'next', 'groupId': groupId});
+  Future<void> play(String groupId) =>
+      _control({'action': 'play', 'groupId': groupId});
+  Future<void> pause(String groupId) =>
+      _control({'action': 'pause', 'groupId': groupId});
+  Future<void> next(String groupId) =>
+      _control({'action': 'next', 'groupId': groupId});
   Future<void> previous(String groupId) =>
       _control({'action': 'previous', 'groupId': groupId});
   Future<void> setVolume(String groupId, int volume) {
@@ -519,9 +497,7 @@ class SonosKioskService {
     'groupId': groupId,
     'favoriteId': favoriteId,
   });
-  Future<void> unlinkMine() => _control({'action': 'unlink'});
-  Future<void> selectAccount(String? uid) =>
-      _control({'action': 'selectAccount', 'accountUid': uid});
+  Future<void> unlink() => _control({'action': 'unlink'});
 
   Future<String?> startLink() async {
     try {
