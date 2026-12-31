@@ -103,8 +103,7 @@ void main() {
     final dial = find.byKey(const Key('thermostat-dial'));
     final rect = tester.getRect(dial);
     final center = rect.center;
-    final radius =
-        rect.width / 2 - (rect.width * 0.075).clamp(8.0, 34.0) * 1.35;
+    final radius = ThermostatDialGeometry.radiusFor(rect.width);
     final start = ThermostatDialGeometry.pointForTemp(center, radius, 20);
     final end = ThermostatDialGeometry.pointForTemp(center, radius, 23);
     final gesture = await tester.startGesture(start);

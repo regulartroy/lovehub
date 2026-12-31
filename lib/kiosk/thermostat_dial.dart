@@ -59,6 +59,25 @@ class ThermostatDialGeometry {
     return snapped.clamp(minTemp, maxTemp);
   }
 
+  static double strokeFor(double side) => side * 0.07;
+
+  /// Room around the ring centre-line for the stroke, the outer glow and the
+  /// target knob (including while dragging).
+  static double insetFor(double side) {
+    final stroke = strokeFor(side);
+    final glowExtent = stroke * 0.7 + glowBlur(stroke) * 2.5;
+    final knobExtent = stroke * 0.95 * 1.15 + stroke * 0.2 * 2;
+    return math.max(glowExtent, knobExtent) + 2;
+  }
+
+  static double glowBlur(double stroke) => stroke * 0.3;
+
+  static double radiusFor(double side) => side / 2 - insetFor(side);
+
+  /// The gauge leaves its bottom quarter empty; trim most of that space when
+  /// grouping the dial with the controls below it.
+  static const double trimmedHeightFactor = 0.9;
+
   /// Point on the ring centre-line for [temp].
   static Offset pointForTemp(Offset center, double radius, double temp) {
     final a = angleForTemp(temp);
@@ -84,6 +103,7 @@ class ThermostatDial extends StatefulWidget {
     required this.heating,
     required this.status,
     this.onTargetChanged,
+    this.dragPreview,
     this.animate = true,
   });
 
@@ -96,6 +116,10 @@ class ThermostatDial extends StatefulWidget {
 
   /// Called with the new target (0.5° steps) when a drag ends.
   final ValueChanged<double>? onTargetChanged;
+
+  /// When provided, the target label lives beneath the dial and this notifier
+  /// carries the live value while dragging.
+  final ValueNotifier<double?>? dragPreview;
 
   /// False disables the pulse (reduced motion).
   final bool animate;
@@ -146,13 +170,17 @@ class _ThermostatDialState extends State<ThermostatDial>
       local,
       Offset(size.width / 2, size.height / 2),
     );
-    if (t != _dragTarget) setState(() => _dragTarget = t);
+    if (t != _dragTarget) {
+      setState(() => _dragTarget = t);
+      widget.dragPreview?.value = t;
+    }
   }
 
   void _endDrag() {
     final t = _dragTarget;
     if (t == null) return;
     setState(() => _dragTarget = null);
+    widget.dragPreview?.value = null;
     if ((t - widget.targetTemp).abs() >= 0.01) widget.onTargetChanged?.call(t);
   }
 
@@ -179,7 +207,10 @@ class _ThermostatDialState extends State<ThermostatDial>
                 : null,
             onPanEnd: draggable ? (_) => _endDrag() : null,
             onPanCancel: draggable
-                ? () => setState(() => _dragTarget = null)
+                ? () {
+                    setState(() => _dragTarget = null);
+                    widget.dragPreview?.value = null;
+                  }
                 : null,
             child: SizedBox(
               width: side,
@@ -207,66 +238,78 @@ class _ThermostatDialState extends State<ThermostatDial>
   }
 
   Widget _centerLabel(double side, double target) {
-    final big = (side * 0.24).clamp(34.0, 132.0);
-    final small = (side * 0.052).clamp(12.0, 26.0);
+    final big = (side * 0.23).clamp(0.0, 140.0);
+    final small = (side * 0.052).clamp(0.0, 28.0);
     final dragging = _dragTarget != null;
-    return Center(
-      child: Padding(
-        padding: EdgeInsets.all(side * 0.17),
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '${widget.currentTemp.toStringAsFixed(1)}°',
-                key: const Key('kiosk-hive-current'),
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: big,
-                  fontWeight: FontWeight.w200,
-                  height: 1.0,
-                  letterSpacing: -1,
-                ),
-              ),
-              SizedBox(height: side * 0.02),
-              Row(
+    final targetText = Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
+      children: [
+        Text(
+          'Set to ',
+          style: TextStyle(
+            color: DashboardTheme.inkMuted,
+            fontSize: small,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        Text(
+          '${target.toStringAsFixed(1)}°',
+          key: const Key('kiosk-hive-target'),
+          style: TextStyle(
+            color: dragging
+                ? Colors.white
+                : (widget.heating
+                      ? const Color(0xFFFFB74D)
+                      : const Color(0xFF90CAF9)),
+            fontSize: small * 1.25,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+      ],
+    );
+    final inner =
+        ThermostatDialGeometry.radiusFor(side) -
+        ThermostatDialGeometry.strokeFor(side) * 1.5;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Center(
+          child: SizedBox(
+            width: math.max(0.0, inner * 1.75),
+            height: math.max(0.0, inner * 1.5),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Column(
                 mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.baseline,
-                textBaseline: TextBaseline.alphabetic,
                 children: [
                   Text(
-                    'Set to ',
+                    '${widget.currentTemp.toStringAsFixed(1)}°',
+                    key: const Key('kiosk-hive-current'),
                     style: TextStyle(
-                      color: DashboardTheme.inkMuted,
-                      fontSize: small,
-                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                      fontSize: big,
+                      fontWeight: FontWeight.w200,
+                      height: 1.0,
+                      letterSpacing: -1,
                     ),
                   ),
-                  Text(
-                    '${target.toStringAsFixed(1)}°',
-                    key: const Key('kiosk-hive-target'),
-                    style: TextStyle(
-                      color: dragging
-                          ? Colors.white
-                          : (widget.heating
-                                ? const Color(0xFFFFB74D)
-                                : const Color(0xFF90CAF9)),
-                      fontSize: small * 1.25,
-                      fontWeight: FontWeight.w800,
-                    ),
+                  if (widget.dragPreview == null) ...[
+                    SizedBox(height: side * 0.025),
+                    Row(mainAxisSize: MainAxisSize.min, children: [targetText]),
+                  ],
+                  SizedBox(height: side * 0.025),
+                  DefaultTextStyle.merge(
+                    style: TextStyle(fontSize: small * 0.9),
+                    child: widget.status,
                   ),
                 ],
               ),
-              SizedBox(height: side * 0.025),
-              DefaultTextStyle.merge(
-                style: TextStyle(fontSize: small * 0.9),
-                child: widget.status,
-              ),
-            ],
+            ),
           ),
         ),
-      ),
+      ],
     );
   }
 }
@@ -303,9 +346,10 @@ class ThermostatDialPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final side = math.min(size.width, size.height);
-    final stroke = (side * 0.075).clamp(8.0, 34.0);
+    if (side <= 0) return;
+    final stroke = ThermostatDialGeometry.strokeFor(side);
     final center = Offset(size.width / 2, size.height / 2);
-    final radius = side / 2 - stroke * 1.35;
+    final radius = ThermostatDialGeometry.radiusFor(side);
     if (radius <= 0) return;
     final rect = Rect.fromCircle(center: center, radius: radius);
     const start = ThermostatDialGeometry.startAngle;
@@ -359,35 +403,76 @@ class ThermostatDialPainter extends CustomPainter {
       );
     }
 
-    // Fill up to the current temperature.
+    // Fill up to the current temperature. The colours run along the arc from
+    // the minimum (amber/yellow) through orange to red at the current
+    // temperature.
     final fillFraction = ThermostatDialGeometry.fractionForTemp(currentTemp);
-    final fillSweep = math.max(0.001, sweep * fillFraction);
-    final colors = heating
-        ? ThermostatDialPainter.fireColors
-        : ThermostatDialPainter.coolColors;
-    final gradient = SweepGradient(
-      startAngle: 0,
-      endAngle: sweep,
-      colors: colors,
-      stops: const [0, 0.55, 1],
-      transform: const GradientRotation(start),
-    );
-    if (heating) {
-      final glow = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = stroke * (1.5 + 0.5 * pulse)
-        ..strokeCap = StrokeCap.round
-        ..shader = gradient.createShader(rect)
-        ..maskFilter = MaskFilter.blur(BlurStyle.normal, stroke * 0.55);
-      canvas.drawArc(rect, start, fillSweep, false, glow);
-    }
-    final fill = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = stroke
-      ..strokeCap = StrokeCap.round
-      ..shader = gradient.createShader(rect);
     if (fillFraction > 0) {
-      canvas.drawArc(rect, start, fillSweep, false, fill);
+      final fillSweep = math.max(0.001, sweep * fillFraction);
+      final colors = heating
+          ? ThermostatDialPainter.fireColors
+          : ThermostatDialPainter.coolColors;
+      final shader = SweepGradient(
+        startAngle: 0,
+        endAngle: fillSweep,
+        colors: colors,
+        stops: const [0, 0.5, 1],
+        transform: const GradientRotation(ThermostatDialGeometry.startAngle),
+      ).createShader(rect);
+      final startPoint = ThermostatDialGeometry.pointForTemp(
+        center,
+        radius,
+        ThermostatDialGeometry.minTemp,
+      );
+      final endAngle = start + fillSweep;
+      final endPoint = Offset(
+        center.dx + radius * math.cos(endAngle),
+        center.dy + radius * math.sin(endAngle),
+      );
+
+      // Butt-ended arc plus explicit round caps: a sweep gradient wraps
+      // round before the start angle, which would colour the start cap red.
+      void drawFill(double width, {MaskFilter? blur}) {
+        final arc = Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = width
+          ..strokeCap = StrokeCap.butt
+          ..shader = shader
+          ..maskFilter = blur;
+        canvas.drawArc(rect, start, fillSweep, false, arc);
+        canvas.drawCircle(
+          startPoint,
+          width / 2,
+          Paint()
+            ..color = colors.first
+            ..maskFilter = blur,
+        );
+        canvas.drawCircle(
+          endPoint,
+          width / 2,
+          Paint()
+            ..color = colors.last
+            ..maskFilter = blur,
+        );
+      }
+
+      if (heating) {
+        // Draw the glow as one opaque layer so the overlapping caps do not
+        // create brighter spots.
+        canvas.saveLayer(
+          Offset.zero & size,
+          Paint()..color = Colors.white.withValues(alpha: 0.55 + 0.3 * pulse),
+        );
+        drawFill(
+          stroke * (1.2 + 0.2 * pulse),
+          blur: MaskFilter.blur(
+            BlurStyle.normal,
+            ThermostatDialGeometry.glowBlur(stroke),
+          ),
+        );
+        canvas.restore();
+      }
+      drawFill(stroke);
     }
 
     // Target knob.
@@ -399,10 +484,10 @@ class ThermostatDialPainter extends CustomPainter {
     final knobR = stroke * (dragging ? 0.95 : 0.78);
     canvas.drawCircle(
       knobCenter,
-      knobR * 1.6,
+      knobR * 1.25,
       Paint()
         ..color = Colors.white.withValues(alpha: dragging ? 0.28 : 0.14)
-        ..maskFilter = MaskFilter.blur(BlurStyle.normal, stroke * 0.3),
+        ..maskFilter = MaskFilter.blur(BlurStyle.normal, stroke * 0.2),
     );
     canvas.drawCircle(knobCenter, knobR, Paint()..color = Colors.white);
     canvas.drawCircle(
@@ -603,7 +688,11 @@ class HiveThermostatControls extends StatelessWidget {
   final bool showHeader;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => _ThermostatPreviewHost(
+    builder: (context, preview) => _build(context, preview),
+  );
+
+  Widget _build(BuildContext context, ValueNotifier<double?> preview) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final heating = hiveIsHeating(state);
     return LayoutBuilder(
@@ -618,6 +707,7 @@ class HiveThermostatControls extends StatelessWidget {
           heating: heating,
           animate: !reduceMotion,
           onTargetChanged: (t) => service.setTargetTemp(t),
+          dragPreview: preview,
           status: ThermostatStatus(
             label: hiveStatusLabel(state),
             heating: heating,
@@ -630,44 +720,159 @@ class HiveThermostatControls extends StatelessWidget {
           state: state,
           compact: compact || (!wide && box.maxHeight < 520),
           dialBeside: wide,
+          preview: preview,
         );
         if (wide) {
-          return Row(
-            children: [
-              Expanded(flex: 6, child: dial),
-              const SizedBox(width: 20),
-              Expanded(
-                flex: 5,
-                child: Center(
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: SizedBox(
-                      width: box.maxWidth * 5 / 11 - 20,
-                      child: controls,
+          // Keep the dial and its controls together as one centred group.
+          final gap = box.maxWidth < 800 ? 12.0 : 32.0;
+          final controlsWidth = math.min(
+            420.0,
+            math.max(220.0, box.maxWidth * 0.36),
+          );
+          final available = math.max(0.0, box.maxWidth - gap - controlsWidth);
+          final side = math.min(box.maxHeight, available);
+          return Center(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                SizedBox(width: side, height: side, child: dial),
+                SizedBox(width: gap),
+                SizedBox(
+                  width: controlsWidth,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: box.maxHeight),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: SizedBox(width: controlsWidth, child: controls),
                     ),
                   ),
                 ),
+              ],
+            ),
+          );
+        }
+
+        final controlsWidth = box.maxWidth.isFinite
+            ? math.min(box.maxWidth, 640.0)
+            : 320.0;
+        final scaledControls = FittedBox(
+          fit: BoxFit.scaleDown,
+          child: SizedBox(width: controlsWidth, child: controls),
+        );
+        if (!box.maxWidth.isFinite || !box.maxHeight.isFinite) {
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: controlsWidth,
+                height:
+                    controlsWidth * ThermostatDialGeometry.trimmedHeightFactor,
+                child: _trimDial(dial),
               ),
+              const SizedBox(height: 8),
+              scaledControls,
             ],
           );
         }
-        return Column(
-          children: [
-            Expanded(flex: 5, child: dial),
-            const SizedBox(height: 6),
-            Flexible(
-              flex: 4,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.topCenter,
-                child: SizedBox(width: box.maxWidth, child: controls),
-              ),
+
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 0),
+          child: CustomMultiChildLayout(
+            delegate: _StackedThermostatLayout(
+              gap: box.maxHeight < 400 ? 2 : 6,
             ),
-          ],
+            children: [
+              LayoutId(id: _StackedSlot.dial, child: _trimDial(dial)),
+              LayoutId(id: _StackedSlot.controls, child: scaledControls),
+            ],
+          ),
         );
       },
     );
   }
+}
+
+Widget _trimDial(Widget dial) => LayoutBuilder(
+  builder: (context, box) {
+    final side = math.min(
+      box.maxWidth,
+      box.maxHeight / ThermostatDialGeometry.trimmedHeightFactor,
+    );
+    return SizedBox.expand(
+      child: Center(
+        child: SizedBox(
+          width: side,
+          height: side * ThermostatDialGeometry.trimmedHeightFactor,
+          child: OverflowBox(
+            alignment: Alignment.topCenter,
+            minWidth: side,
+            maxWidth: side,
+            minHeight: side,
+            maxHeight: side,
+            child: dial,
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+class _ThermostatPreviewHost extends StatefulWidget {
+  const _ThermostatPreviewHost({required this.builder});
+
+  final Widget Function(BuildContext, ValueNotifier<double?>) builder;
+
+  @override
+  State<_ThermostatPreviewHost> createState() => _ThermostatPreviewHostState();
+}
+
+class _ThermostatPreviewHostState extends State<_ThermostatPreviewHost> {
+  final ValueNotifier<double?> _preview = ValueNotifier<double?>(null);
+
+  @override
+  void dispose() {
+    _preview.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _preview);
+}
+
+enum _StackedSlot { dial, controls }
+
+/// Lays out the dial directly above its controls and centres the whole group.
+class _StackedThermostatLayout extends MultiChildLayoutDelegate {
+  _StackedThermostatLayout({required this.gap});
+
+  final double gap;
+
+  @override
+  void performLayout(Size size) {
+    final controls = layoutChild(
+      _StackedSlot.controls,
+      BoxConstraints(maxWidth: size.width, maxHeight: size.height * 0.52),
+    );
+    final remaining = math.max(0.0, size.height - controls.height - gap);
+    const factor = ThermostatDialGeometry.trimmedHeightFactor;
+    final side = math.min(size.width, remaining / factor);
+    final dial = layoutChild(
+      _StackedSlot.dial,
+      BoxConstraints.tightFor(width: size.width, height: side * factor),
+    );
+    final total = dial.height + gap + controls.height;
+    final top = math.max(0.0, (size.height - total) / 2);
+    positionChild(_StackedSlot.dial, Offset(0, top));
+    positionChild(
+      _StackedSlot.controls,
+      Offset((size.width - controls.width) / 2, top + dial.height + gap),
+    );
+  }
+
+  @override
+  bool shouldRelayout(covariant _StackedThermostatLayout oldDelegate) =>
+      oldDelegate.gap != gap;
 }
 
 class _ControlsColumn extends StatelessWidget {
@@ -676,38 +881,69 @@ class _ControlsColumn extends StatelessWidget {
     required this.state,
     required this.compact,
     required this.dialBeside,
+    required this.preview,
   });
+
+  final ValueNotifier<double?> preview;
 
   final HiveKioskService service;
   final HiveHomeState state;
   final bool compact;
   final bool dialBeside;
 
+  Widget _steps(double target, double button) => Row(
+    mainAxisSize: MainAxisSize.min,
+    mainAxisAlignment: MainAxisAlignment.center,
+    children: [
+      ThermostatStepButton(
+        key: const Key('kiosk-hive-minus'),
+        icon: Icons.remove_rounded,
+        tooltip: 'Lower target by 0.5°',
+        size: button,
+        onTap: () => service.adjustTarget(-0.5),
+      ),
+      SizedBox(width: compact ? 10 : 16),
+      Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.baseline,
+        textBaseline: TextBaseline.alphabetic,
+        children: [
+          Text(
+            'Set to ',
+            style: TextStyle(
+              color: DashboardTheme.inkMuted,
+              fontSize: compact ? 17 : 23,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          Text(
+            '${target.toStringAsFixed(1)}°',
+            key: const Key('kiosk-hive-target'),
+            style: TextStyle(
+              color: hiveIsHeating(state)
+                  ? const Color(0xFFFFB74D)
+                  : const Color(0xFF90CAF9),
+              fontSize: compact ? 17 : 23,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+        ],
+      ),
+      SizedBox(width: compact ? 10 : 16),
+      ThermostatStepButton(
+        key: const Key('kiosk-hive-plus'),
+        icon: Icons.add_rounded,
+        tooltip: 'Raise target by 0.5°',
+        size: button,
+        onTap: () => service.adjustTarget(0.5),
+      ),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) {
-    final button = compact ? 52.0 : 72.0;
+    final button = compact ? 48.0 : 64.0;
     final boosting = state.mode == HiveHeatingMode.boost;
-    final steps = Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        ThermostatStepButton(
-          key: const Key('kiosk-hive-minus'),
-          icon: Icons.remove_rounded,
-          tooltip: 'Lower target by 0.5°',
-          size: button,
-          onTap: () => service.adjustTarget(-0.5),
-        ),
-        SizedBox(width: compact ? 28 : 48),
-        ThermostatStepButton(
-          key: const Key('kiosk-hive-plus'),
-          icon: Icons.add_rounded,
-          tooltip: 'Raise target by 0.5°',
-          size: button,
-          onTap: () => service.adjustTarget(0.5),
-        ),
-      ],
-    );
-
     final modes = Wrap(
       alignment: WrapAlignment.center,
       spacing: 8,
@@ -759,8 +995,15 @@ class _ControlsColumn extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        steps,
-        SizedBox(height: compact ? 8 : 16),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: ValueListenableBuilder<double?>(
+            valueListenable: preview,
+            builder: (context, value, _) =>
+                _steps(value ?? state.targetTemp, button),
+          ),
+        ),
+        SizedBox(height: compact ? 10 : 18),
         modes,
         SizedBox(height: compact ? 6 : 10),
         boosts,
