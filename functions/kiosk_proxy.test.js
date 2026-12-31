@@ -69,8 +69,6 @@ test('config is optional and read from env', () => {
 test('kiosk functions load without any secrets declared', () => {
   const fns = createKioskFunctions({ assertHubMember: async () => {}, firestore: () => ({}), env: {} });
   assert.deepEqual(Object.keys(fns).sort(), [
-    'kioskHiveControl',
-    'kioskHiveState',
     'kioskSpotifyAuthCallback',
     'kioskSpotifyAuthStart',
     'kioskSpotifyControl',

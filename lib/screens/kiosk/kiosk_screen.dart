@@ -8,6 +8,7 @@ import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../kiosk/hive_kiosk_service.dart';
+import '../../kiosk/hive_panel.dart';
 import '../../kiosk/kiosk_events.dart';
 import '../../kiosk/kiosk_media_state.dart';
 import '../../kiosk/kiosk_link_launcher.dart';
@@ -24,7 +25,6 @@ import '../../widgets/dashboard/dashboard_theme.dart';
 import '../dashboard_screen.dart';
 
 const _spotifyGreen = Color(0xFF1ED760);
-const _hiveOrange = Color(0xFFFFB74D);
 const _nightKey = 'lovehub.kiosk.night';
 
 /// Returns to LoveHub. A direct /#/kiosk link creates an initial kiosk route
@@ -259,7 +259,8 @@ class KioskScreen extends StatefulWidget {
 class _KioskScreenState extends State<KioskScreen> {
   late final SpotifyKioskService _spotify =
       widget.spotify ?? ProxySpotifyKioskService(hubId: widget.hubId);
-  late final HiveKioskService _hive = widget.hive ?? DemoHiveKioskService();
+  late final HiveKioskService _hive =
+      widget.hive ?? ProxyHiveKioskService(hubId: widget.hubId);
   late final SonosKioskService _sonos =
       widget.sonos ?? SonosKioskService(hubId: widget.hubId);
   late bool _showHive = widget.hive != null;
@@ -492,7 +493,7 @@ class _KioskScreenState extends State<KioskScreen> {
       children: [
         Expanded(
           child: _showHive
-              ? _HivePanel(service: _hive, compact: compact)
+              ? HivePanel(service: _hive, compact: compact)
               : SonosPanel(service: _sonos, compact: compact),
         ),
         Align(
@@ -504,7 +505,7 @@ class _KioskScreenState extends State<KioskScreen> {
               foregroundColor: DashboardTheme.inkMuted,
               visualDensity: VisualDensity.compact,
             ),
-            child: Text(_showHive ? 'Show Sonos' : 'Show Hive demo'),
+            child: Text(_showHive ? 'Show Sonos' : 'Show Hive'),
           ),
         ),
       ],
@@ -1475,20 +1476,16 @@ class _PresetChip extends StatelessWidget {
     required this.label,
     required this.tint,
     required this.onTap,
-    this.selected = false,
   });
 
   final String label;
   final Color tint;
   final VoidCallback onTap;
-  final bool selected;
 
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: selected
-          ? DashboardTheme.fade(tint, 0.32)
-          : Colors.white.withValues(alpha: 0.06),
+      color: Colors.white.withValues(alpha: 0.06),
       borderRadius: BorderRadius.circular(999),
       child: InkWell(
         borderRadius: BorderRadius.circular(999),
@@ -1499,313 +1496,19 @@ class _PresetChip extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(999),
             border: Border.all(
-              color: DashboardTheme.fade(tint, selected ? 0.8 : 0.3),
+              color: DashboardTheme.fade(tint, 0.3),
             ),
           ),
           child: Text(
             label,
-            style: TextStyle(
-              color: selected ? Colors.white : DashboardTheme.inkMuted,
+            style: const TextStyle(
+              color: DashboardTheme.inkMuted,
               fontSize: 12,
               fontWeight: FontWeight.w700,
             ),
           ),
         ),
       ),
-    );
-  }
-}
-
-class _HivePanel extends StatelessWidget {
-  const _HivePanel({required this.service, required this.compact});
-
-  final HiveKioskService service;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) {
-    return StreamBuilder<HiveHomeState>(
-      stream: service.changes,
-      initialData: service.state,
-      builder: (context, snap) {
-        final s = snap.data ?? service.state;
-        return _GlassPanel(
-          tint: _hiveOrange,
-          padding: EdgeInsets.all(compact ? 10 : 14),
-          child: LayoutBuilder(
-            builder: (context, box) => FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.topCenter,
-              child: SizedBox(
-                width: box.maxWidth,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _PanelHeader(
-                      icon: Icons.thermostat_rounded,
-                      label: 'HIVE HEATING',
-                      tint: _hiveOrange,
-                      trailing: service.isDemo
-                          ? const _DemoBadge(tint: _hiveOrange)
-                          : null,
-                    ),
-                    SizedBox(height: compact ? 4 : 8),
-                    _temps(s),
-                    SizedBox(height: compact ? 6 : 10),
-                    _modes(s),
-                    SizedBox(height: compact ? 6 : 10),
-                    _hotWater(s),
-                    const SizedBox(height: 8),
-                    const Text(
-                      'HOME',
-                      style: TextStyle(
-                        color: DashboardTheme.inkFaint,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1.4,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    _devices(s),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _temps(HiveHomeState s) {
-    final status = s.mode == HiveHeatingMode.off
-        ? 'Heating off'
-        : (s.heatingOn ? 'Heating' : 'Idle');
-    return Row(
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'INSIDE',
-                style: TextStyle(
-                  color: DashboardTheme.inkFaint,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.2,
-                ),
-              ),
-              Text(
-                '${s.currentTemp.toStringAsFixed(1)}°',
-                key: const Key('kiosk-hive-current'),
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: compact ? 28 : 36,
-                  fontWeight: FontWeight.w300,
-                  height: 1.05,
-                ),
-              ),
-              Text(
-                status,
-                style: TextStyle(
-                  color: s.heatingOn ? _hiveOrange : DashboardTheme.inkMuted,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ),
-        ),
-        _RoundButton(
-          key: const Key('kiosk-hive-minus'),
-          icon: Icons.remove_rounded,
-          tooltip: 'Lower target by 0.5°',
-          onTap: () => service.adjustTarget(-0.5),
-        ),
-        SizedBox(
-          width: compact ? 70 : 84,
-          child: Column(
-            children: [
-              const Text(
-                'TARGET',
-                style: TextStyle(
-                  color: DashboardTheme.inkFaint,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.2,
-                ),
-              ),
-              Text(
-                '${s.targetTemp.toStringAsFixed(1)}°',
-                key: const Key('kiosk-hive-target'),
-                style: TextStyle(
-                  color: _hiveOrange,
-                  fontSize: compact ? 26 : 32,
-                  fontWeight: FontWeight.w700,
-                  height: 1.05,
-                ),
-              ),
-            ],
-          ),
-        ),
-        _RoundButton(
-          key: const Key('kiosk-hive-plus'),
-          icon: Icons.add_rounded,
-          tooltip: 'Raise target by 0.5°',
-          onTap: () => service.adjustTarget(0.5),
-        ),
-      ],
-    );
-  }
-
-  Widget _modes(HiveHomeState s) {
-    return Wrap(
-      spacing: 6,
-      runSpacing: 6,
-      children: [
-        for (final m in HiveHeatingMode.values)
-          _PresetChip(
-            key: Key('kiosk-hive-mode-${m.name}'),
-            label: m.label,
-            tint: _hiveOrange,
-            selected: s.mode == m,
-            onTap: () => service.setMode(m),
-          ),
-      ],
-    );
-  }
-
-  Widget _hotWater(HiveHomeState s) {
-    final label = s.hotWaterBoost
-        ? 'Hot water boost on'
-        : (s.hotWaterOn ? 'Hot water on' : 'Hot water off');
-    return Row(
-      children: [
-        Expanded(
-          child: Material(
-            color: Colors.white.withValues(alpha: 0.06),
-            borderRadius: BorderRadius.circular(12),
-            child: InkWell(
-              key: const Key('kiosk-hive-hotwater'),
-              borderRadius: BorderRadius.circular(12),
-              onTap: () => service.setHotWater(on: !s.hotWaterOn),
-              child: Container(
-                constraints: const BoxConstraints(minHeight: 44),
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.water_drop_rounded,
-                      size: 18,
-                      color: s.hotWaterOn
-                          ? DashboardTheme.weather
-                          : DashboardTheme.inkFaint,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(width: 6),
-        _PresetChip(
-          key: const Key('kiosk-hive-hw-boost'),
-          label: 'Boost',
-          tint: DashboardTheme.weather,
-          selected: s.hotWaterBoost,
-          onTap: () => service.setHotWater(boost: !s.hotWaterBoost),
-        ),
-      ],
-    );
-  }
-
-  Widget _devices(HiveHomeState s) {
-    final tiles = <Widget>[
-      for (final d in s.devices)
-        Material(
-          color: d.isOn
-              ? DashboardTheme.fade(_hiveOrange, 0.22)
-              : Colors.white.withValues(alpha: 0.05),
-          borderRadius: BorderRadius.circular(12),
-          child: InkWell(
-            key: Key('kiosk-hive-device-${d.id}'),
-            borderRadius: BorderRadius.circular(12),
-            onTap: d.readOnly ? null : () => service.setDevice(d.id, !d.isOn),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Row(
-                children: [
-                  Icon(
-                    switch (d.kind) {
-                      'light' => Icons.lightbulb_rounded,
-                      'sensor' => Icons.sensor_door_rounded,
-                      _ => Icons.power_rounded,
-                    },
-                    size: 18,
-                    color: d.isOn ? _hiveOrange : DashboardTheme.inkMuted,
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          d.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        Text(
-                          d.detail ?? (d.isOn ? 'On' : 'Off'),
-                          style: const TextStyle(
-                            color: DashboardTheme.inkMuted,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-    ];
-    Widget tile(int i) => i < tiles.length
-        ? SizedBox(height: 48, child: tiles[i])
-        : const SizedBox.shrink();
-    return Column(
-      children: [
-        for (var row = 0; row * 2 < tiles.length; row++) ...[
-          if (row > 0) const SizedBox(height: 6),
-          Row(
-            children: [
-              Expanded(child: tile(row * 2)),
-              const SizedBox(width: 6),
-              Expanded(child: tile(row * 2 + 1)),
-            ],
-          ),
-        ],
-      ],
     );
   }
 }
