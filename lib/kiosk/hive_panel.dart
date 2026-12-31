@@ -85,7 +85,7 @@ class _HivePanelState extends State<HivePanel> {
       if (mounted) {
         setState(() => _inlineError = 'Could not unlink Hive. Try again.');
       }
-    } finally {}
+    }
   }
 
   @override

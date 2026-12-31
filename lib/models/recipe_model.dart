@@ -31,8 +31,7 @@ class Recipe {
       title: data['title'] ?? '',
       ingredients: List<String>.from(data['ingredients'] ?? []),
       method: data['method'], // Loads the method from the database
-      sourceUrl:
-          data['sourceUrl'] is String &&
+      sourceUrl: data['sourceUrl'] is String &&
               (data['sourceUrl'] as String).trim().isNotEmpty
           ? data['sourceUrl'] as String
           : null,

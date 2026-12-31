@@ -240,8 +240,8 @@ void main() {
       expect(find.text('Spotify'), findsOneWidget);
       expect(find.text('Sonos'), findsOneWidget);
       expect(find.text('Kitchen radio'), findsNothing);
-      expect(find.text('HIVE HEATING'), findsOneWidget);
-      expect(find.text('PREVIEW / DEMO'), findsOneWidget);
+      expect(find.text('Hive'), findsOneWidget);
+      expect(find.text('PREVIEW / DEMO'), findsNothing);
       expect(find.text('Sunday Morning'), findsOneWidget);
     });
 
@@ -251,7 +251,7 @@ void main() {
       expect(tester.takeException(), isNull);
       await pump(tester, size: const Size(412, 915));
       expect(tester.takeException(), isNull);
-      expect(find.text('HIVE HEATING'), findsOneWidget);
+      expect(find.text('Hive'), findsOneWidget);
     });
 
     testWidgets('spotify controls work in demo', (tester) async {

@@ -236,6 +236,8 @@ void main() {
     expect(find.byKey(const Key('kiosk-hive-hw-boost')), findsOneWidget);
 
     // Unlink with confirmation
+    await tester.tap(find.byKey(const Key('kiosk-hive-menu')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('kiosk-hive-unlink')));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(FilledButton, 'Unlink'));

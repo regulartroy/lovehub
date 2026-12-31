@@ -33,11 +33,7 @@ class KioskEvent {
     end: e.end,
     allDay: e.allDay,
     tentative: e.isTentative,
-    isShift: isShiftEvent(
-      source: e.source,
-      category: e.category,
-      title: e.summary,
-    ),
+    isShift: isShiftEvent(source: e.source, category: e.category, title: e.summary),
     category: e.category,
   );
 }
@@ -63,8 +59,7 @@ bool _overlapsDay(KioskEvent e, DateTime day) {
   // An event ending exactly at midnight belongs to the day before.
   final eEnd = e.end.isAfter(e.start) ? e.end : e.start;
   final startsBeforeEnd = e.start.isBefore(end);
-  final endsAfterStart =
-      eEnd.isAfter(start) ||
+  final endsAfterStart = eEnd.isAfter(start) ||
       (!eEnd.isAfter(e.start) && !e.start.isBefore(start));
   return startsBeforeEnd && endsAfterStart;
 }
@@ -148,8 +143,6 @@ Stream<List<KioskEvent>> watchHubKioskEvents(String hubId, {DateTime? now}) {
     return (id: active, name: nameOf(active));
   }
   final keys = joined.keys.toList()
-    ..sort(
-      (a, b) => nameOf(a).toLowerCase().compareTo(nameOf(b).toLowerCase()),
-    );
+    ..sort((a, b) => nameOf(a).toLowerCase().compareTo(nameOf(b).toLowerCase()));
   return (id: keys.first, name: nameOf(keys.first));
 }

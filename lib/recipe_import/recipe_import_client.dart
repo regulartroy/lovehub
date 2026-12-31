@@ -145,7 +145,10 @@ Future<FetchedRecipePage> _firebaseFetch(String url, String hubId) async {
     options: HttpsCallableOptions(timeout: const Duration(seconds: 25)),
   );
   try {
-    final result = await callable.call<dynamic>({'url': url, 'hubId': hubId});
+    final result = await callable.call<dynamic>({
+      'url': url,
+      'hubId': hubId,
+    });
     return fetchedPageFromCallable(result.data, fallbackUrl: url);
   } on FirebaseFunctionsException catch (error) {
     throw RecipeImportException(
@@ -173,9 +176,7 @@ FetchedRecipePage fetchedPageFromCallable(
     );
   }
   return FetchedRecipePage(
-    finalUrl: finalUrl is String && finalUrl.isNotEmpty
-        ? finalUrl
-        : fallbackUrl,
+    finalUrl: finalUrl is String && finalUrl.isNotEmpty ? finalUrl : fallbackUrl,
     html: html,
     imageUrl: imageUrl is String && imageUrl.isNotEmpty ? imageUrl : null,
   );

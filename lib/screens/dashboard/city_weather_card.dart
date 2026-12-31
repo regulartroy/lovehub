@@ -221,7 +221,7 @@ class _CityWeatherCardState extends State<CityWeatherCard> {
             for (var i = 0; i < count; i++)
               SizedBox(
                 width: w,
-                height: 104,
+                height: 112,
                 child: _hourCell(hourly, i, showMidnightDivider: false),
               ),
           ],

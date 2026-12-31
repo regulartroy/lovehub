@@ -143,11 +143,7 @@ class _DashboardOptionsScreenState extends State<DashboardOptionsScreen> {
               ),
               TextButton.icon(
                 onPressed: widget.onAddCityTap,
-                icon: const Icon(
-                  Icons.add,
-                  color: DashboardTheme.weather,
-                  size: 18,
-                ),
+                icon: const Icon(Icons.add, color: DashboardTheme.weather, size: 18),
                 label: const Text(
                   'Add city',
                   style: TextStyle(color: DashboardTheme.weather),
@@ -201,9 +197,7 @@ class _DashboardOptionsScreenState extends State<DashboardOptionsScreen> {
                     data?['primaryCity'] ?? widget.primaryCity;
 
                 return Container(
-                  decoration: DashboardTheme.glassCard(
-                    tint: DashboardTheme.weather,
-                  ),
+                  decoration: DashboardTheme.glassCard(tint: DashboardTheme.weather),
                   child: Column(
                     children: liveCities.map((city) {
                       final bool isPrimary = city['name'] == livePrimary;
